@@ -1,7 +1,7 @@
 import calendar
 import json
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
@@ -50,7 +50,12 @@ def empty(container):
 
 def short_date(value):
     day = date.fromisoformat(value)
-    return "Today" if day == date.today() else day.strftime("%a %d %b")
+    today = date.today()
+    if day == today:
+        return "Today"
+    if day == today + timedelta(days=1):
+        return "Tomorrow"
+    return day.strftime("%a %d %b")
 
 
 def local_time(stamp):

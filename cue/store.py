@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .providers import SyncError, caldav_repeat_start, parse_ical
+from .providers import SyncError, caldav_repeat_start, graph_due_date, parse_ical
 from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat_rule, next_occurrence, repeat_due, repeat_pattern, shift_reminder
 
 
@@ -87,11 +87,39 @@ class Store:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
             if "raw" in columns:
+                self.update_cached_microsoft_due_dates(db)
                 self.restore_cached_repeats(db, custom_only="recurrence" in columns)
             list_columns = {row["name"] for row in db.execute("PRAGMA table_info(lists)")}
             for name in ("hidden", "favorite"):
                 if name not in list_columns:
                     db.execute(f"ALTER TABLE lists ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def update_cached_microsoft_due_dates(db):
+        migration = "microsoft-local-due-dates-v1"
+        if db.execute("SELECT 1 FROM settings WHERE key=?", (migration,)).fetchone():
+            return
+        rows = db.execute("""SELECT tasks.id, tasks.raw, tasks.due, tasks.dirty, tasks.recurrence FROM tasks
+            JOIN lists ON lists.id=tasks.list_id JOIN accounts ON accounts.id=lists.account_id
+            WHERE accounts.kind='microsoft' AND tasks.deleted=0 AND tasks.raw IS NOT NULL AND tasks.due IS NOT NULL""")
+        for task in rows:
+            try:
+                raw = json.loads(task["raw"])
+            except ValueError:
+                continue
+            original = raw.get("dueDateTime") if isinstance(raw, dict) else None
+            if not isinstance(original, dict) or not isinstance(stamp := original.get("dateTime"), str):
+                continue
+            # Pending edits use the former UTC date as their baseline. Keep changes the user made to it.
+            if task["dirty"] and task["due"] != stamp[:10]:
+                continue
+            due = graph_due_date(original)
+            if due and due != task["due"]:
+                rule = task["recurrence"]
+                if not task["dirty"] or rule == graph_repeat_rule(raw.get("recurrence"), task["due"]):
+                    rule = graph_repeat_rule(raw.get("recurrence"), due)
+                db.execute("UPDATE tasks SET due=?, recurrence=? WHERE id=?", (due, rule, task["id"]))
+        db.execute("INSERT INTO settings (key, value) VALUES (?, 'true')", (migration,))
 
     @staticmethod
     def restore_cached_repeats(db, *, custom_only=False):

@@ -490,22 +490,36 @@ class PlainHTML(HTMLParser):
             self.parts.append("\n")
 
 
-def graph_datetime(data):
-    if not data or not data.get("dateTime"):
+def graph_timestamp(data):
+    if not isinstance(data, dict) or not isinstance(data.get("dateTime"), str):
         return None
     try:
         value = datetime.fromisoformat(data["dateTime"])
-        if not value.tzinfo:
-            zone = data.get("timeZone", "UTC")
-            try:
-                value = value.replace(tzinfo=ZoneInfo(zone))
-            except ZoneInfoNotFoundError:
-                # Graph To Do typically uses UTC, but a legacy Windows zone can
-                # appear. Leave that reminder intact on Graph and skip it locally.
-                return None
-        return value.astimezone(timezone.utc).isoformat(timespec="seconds")
     except ValueError:
         return None
+    if value.tzinfo is None:
+        try:
+            value = value.replace(tzinfo=ZoneInfo(data.get("timeZone") or "UTC"))
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            # Keep the calendar date usable when a legacy Windows zone is unknown.
+            return value
+    return value
+
+
+def graph_datetime(data):
+    value = graph_timestamp(data)
+    if value and value.tzinfo:
+        return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return None
+
+
+def graph_due_date(data):
+    value = graph_timestamp(data)
+    if value is None:
+        return None
+    if value.tzinfo and len(data["dateTime"]) > 10:
+        value = value.astimezone()
+    return value.date().isoformat()
 
 
 def graph_task(data):
@@ -515,7 +529,7 @@ def graph_task(data):
         parser = PlainHTML()
         parser.feed(notes)
         notes = "".join(parser.parts).strip()
-    due = (data.get("dueDateTime") or {}).get("dateTime", "")[:10] or None
+    due = graph_due_date(data.get("dueDateTime"))
     return dict(remote_id=data["id"], remote_version=data.get("lastModifiedDateTime"), raw=json.dumps(data),
                 title=data.get("title") or "Untitled task", notes=notes, due=due,
                 recurrence=graph_repeat_rule(data.get("recurrence"), due),
@@ -545,7 +559,9 @@ def graph_fields(task):
     if task["notes"] != base.get("notes"):
         result["body"] = {"contentType": "text", "content": task["notes"]}
     if task["due"] != base.get("due"):
-        result["dueDateTime"] = {"dateTime": task["due"] + "T00:00:00", "timeZone": "UTC"} if task["due"] else None
+        due = task["due"]
+        utc = datetime.fromisoformat(due).astimezone(timezone.utc).replace(tzinfo=None) if due else None
+        result["dueDateTime"] = {"dateTime": utc.isoformat(timespec="seconds"), "timeZone": "UTC"} if utc else None
     repeat = task.get("recurrence")
     if repeat != base.get("recurrence") or (repeat and repeat != GRAPH_CUSTOM and task["due"] != base.get("due")):
         result["recurrence"] = graph_repeat(repeat, task["due"])

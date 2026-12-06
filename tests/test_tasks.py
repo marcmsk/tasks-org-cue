@@ -1,10 +1,11 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from threading import Event
-from time import time
+from time import time, tzset
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
@@ -37,6 +38,16 @@ END:VCALENDAR
 
 def task(raw=ICS):
     return parse_ical(raw, "https://example.test/tasks/server-task.ics", '"1"')
+
+
+@contextmanager
+def local_timezone(zone):
+    try:
+        with patch.dict("os.environ", {"TZ": zone}):
+            tzset()
+            yield
+    finally:
+        tzset()
 
 
 class StoreTest(unittest.TestCase):
@@ -92,6 +103,7 @@ class StoreTest(unittest.TestCase):
         self.assertIn("UID:server-task", payload)
         self.assertFalse(task(payload)["completed"])
 
+    @local_timezone("UTC")
     def test_microsoft_completes_the_task_on_the_server_and_saves_the_next_occurrence(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
         list_id = self.store.upsert_remote_list("ms", "work", "Work")
@@ -223,6 +235,30 @@ class StoreTest(unittest.TestCase):
             db.execute("UPDATE tasks SET recurrence=? WHERE list_id=?", (GRAPH_CUSTOM, list_id))
         reopened = Store(self.store.path)
         self.assertEqual(reopened.tasks()[0]["recurrence"], rule)
+
+    def test_existing_microsoft_cache_corrects_due_dates_without_overwriting_pending_edits(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        with local_timezone("Europe/Berlin"):
+            native = {"dueDateTime": {"dateTime": "2026-12-06T23:00:00.0000000", "timeZone": "UTC"}}
+            self.store.reconcile(list_id, [graph_task(dict(native, id=name, title=name))
+                                          for name in ("cached", "edited title", "edited date")])
+            items = {item["title"]: item["id"] for item in self.store.tasks()}
+            with self.store.db() as db:
+                db.execute("DELETE FROM settings WHERE key='microsoft-local-due-dates-v1'")
+                db.execute("UPDATE tasks SET due='2026-12-06' WHERE list_id=?", (list_id,))
+            self.store.edit_task(items["edited title"], {"title": "Local title"})
+            self.store.edit_task(items["edited date"], {"due": "2026-12-10"})
+
+            upgraded = Store(self.store.path)
+            self.assertEqual(upgraded.task(items["cached"])["due"], "2026-12-07")
+            self.assertFalse(upgraded.task(items["cached"])["dirty"])
+            pending = upgraded.task(items["edited title"])
+            self.assertEqual(pending["due"], "2026-12-07")
+            self.assertEqual(graph_fields(pending), {"title": "Local title"})
+            self.assertEqual(upgraded.task(items["edited date"])["due"], "2026-12-10")
+            upgraded.edit_task(items["cached"], {"due": "2026-12-06"})
+            self.assertEqual(Store(self.store.path).task(items["cached"])["due"], "2026-12-06")
 
     def test_local_subtasks_persist_and_delete_as_a_branch(self):
         parent = self.store.add_task("inbox", "Parent")
@@ -484,6 +520,18 @@ class StoreTest(unittest.TestCase):
 
 
 class ProviderTest(unittest.TestCase):
+    def test_microsoft_due_dates_round_trip_at_local_midnight_with_dst(self):
+        cases = (('Europe/Berlin', '2026-12-07', '2026-12-06T23:00:00'),
+                 ('Europe/Berlin', '2026-07-07', '2026-07-06T22:00:00'),
+                 ('America/New_York', '2026-12-07', '2026-12-07T05:00:00'))
+        for zone, day, stamp in cases:
+            with self.subTest(zone=zone, day=day), local_timezone(zone):
+                due = {"dateTime": stamp, "timeZone": "UTC"}
+                remote = graph_task({"id": "fixture", "title": "Due task", "dueDateTime": due})
+                self.assertEqual(remote["due"], day)
+                self.assertEqual(graph_fields(dict(remote, raw=None))["dueDateTime"], due)
+                self.assertEqual(graph_fields(dict(remote, title="Updated")), {"title": "Updated"})
+
     def test_weekday_and_finite_repeat_rules_follow_the_calendar(self):
         friday = date(2026, 12, 4)
         self.assertEqual(next_occurrence(WEEKDAYS, friday.isoformat(), today=friday), ("2026-12-07", WEEKDAYS))
@@ -491,6 +539,7 @@ class ProviderTest(unittest.TestCase):
                          ("2026-12-05", "FREQ=DAILY;COUNT=1"))
         self.assertEqual(next_occurrence("FREQ=DAILY;COUNT=1", friday.isoformat(), today=friday), (None, None))
 
+    @local_timezone("UTC")
     def test_microsoft_repeat_writes_a_native_pattern_and_preserves_a_custom_rule(self):
         due = "2026-12-07"
         original = {"id": "walk", "title": "Take a walk", "dueDateTime": {"dateTime": due + "T00:00:00"}}
