@@ -1,3 +1,5 @@
+import calendar
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from dateutil.rrule import rrulestr
@@ -15,33 +17,82 @@ REPEAT_CHOICES = (
 GRAPH_CUSTOM = "microsoft-custom"
 DAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 GRAPH_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+FREQUENCIES = ("DAILY", "WEEKLY", "MONTHLY", "YEARLY")
+GRAPH_FREQUENCIES = dict(zip(FREQUENCIES, ("daily", "weekly", "absoluteMonthly", "absoluteYearly")))
 
 
 class RepeatError(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class RepeatPattern:
+    frequency: str
+    interval: int = 1
+    weekdays: tuple[str, ...] = ()
+    week_start: str = "MO"
+
+    def rule(self):
+        parts = ["FREQ=" + self.frequency]
+        if self.interval != 1:
+            parts.append(f"INTERVAL={self.interval}")
+        if self.weekdays:
+            parts.append("BYDAY=" + ",".join(self.weekdays))
+        if self.frequency == "WEEKLY" and self.week_start != "MO":
+            parts.append("WKST=" + self.week_start)
+        return ";".join(parts)
+
+
+def repeat_pattern(rule):
+    if not rule:
+        return None
+    try:
+        parts = dict(part.split("=", 1) for part in rule.upper().split(";"))
+        frequency = parts.pop("FREQ", "")
+        interval = int(parts.pop("INTERVAL", "1"))
+        days = set(parts.pop("BYDAY").split(",")) if frequency == "WEEKLY" and "BYDAY" in parts else set()
+        week_start = parts.pop("WKST", "MO") if frequency == "WEEKLY" else "MO"
+    except ValueError:
+        return None
+    if parts or frequency not in FREQUENCIES or interval < 1 or days.difference(DAY_CODES) or week_start not in DAY_CODES:
+        return None
+    return RepeatPattern(frequency, interval, tuple(day for day in DAY_CODES if day in days), week_start)
+
+
 def repeat_preset(rule, due):
     if not rule:
         return None
-    parts = dict(part.split("=", 1) for part in rule.upper().split(";") if "=" in part)
-    if parts.get("INTERVAL") == "1":
-        del parts["INTERVAL"]
-    if set(parts) == {"FREQ", "BYDAY"} and parts["FREQ"] == "WEEKLY":
-        days = set(parts["BYDAY"].split(","))
-        if days == set(DAY_CODES[:5]):
+    pattern = repeat_pattern(rule)
+    if not pattern or pattern.interval != 1:
+        return ""
+    if pattern.weekdays:
+        if pattern.weekdays == DAY_CODES[:5]:
             return WEEKDAYS
-        if due and days == {DAY_CODES[date.fromisoformat(due).weekday()]}:
+        if due and pattern.weekdays == (DAY_CODES[date.fromisoformat(due).weekday()],):
             return "FREQ=WEEKLY"
-    if set(parts) == {"FREQ"} and (rule := "FREQ=" + parts["FREQ"]) in dict(REPEAT_CHOICES):
-        return rule
-    return ""
+        return ""
+    return "FREQ=" + pattern.frequency
+
+
+def repeat_description(rule, due):
+    preset = repeat_preset(rule, due)
+    if preset != "":
+        return dict(REPEAT_CHOICES)[preset]
+    if not (pattern := repeat_pattern(rule)):
+        return "Custom"
+    unit = dict(zip(FREQUENCIES, ("day", "week", "month", "year")))[pattern.frequency]
+    description = f"Every {unit}" if pattern.interval == 1 else f"Every {pattern.interval} {unit}s"
+    if pattern.weekdays:
+        days = ", ".join(calendar.day_abbr[DAY_CODES.index(day)] for day in pattern.weekdays)
+        description += f" · {days}"
+    return description
 
 
 def repeat_due(rule, due):
     day = date.fromisoformat(due) if due else date.today()
-    if rule == WEEKDAYS and day.weekday() >= 5:
-        day += timedelta(days=7 - day.weekday())
+    if (pattern := repeat_pattern(rule)) and pattern.weekdays:
+        days = min((DAY_CODES.index(weekday) - day.weekday()) % 7 for weekday in pattern.weekdays)
+        day += timedelta(days=days)
     return day.isoformat()
 
 
@@ -87,14 +138,15 @@ def shift_reminder(stamp, days):
 def graph_repeat(rule, due):
     if rule is None:
         return None
-    if rule not in dict(REPEAT_CHOICES) or not due:
+    repeat = repeat_pattern(rule)
+    if not repeat or not due:
         raise RepeatError("Choose a supported Microsoft To Do repeat pattern and due date.")
     day = date.fromisoformat(due)
-    pattern = {"type": {"FREQ=DAILY": "daily", WEEKDAYS: "weekly", "FREQ=WEEKLY": "weekly",
-                        "FREQ=MONTHLY": "absoluteMonthly", "FREQ=YEARLY": "absoluteYearly"}[rule], "interval": 1}
+    pattern = {"type": GRAPH_FREQUENCIES[repeat.frequency], "interval": repeat.interval}
     if pattern["type"] == "weekly":
-        pattern.update(daysOfWeek=list(GRAPH_DAYS[:5]) if rule == WEEKDAYS else [GRAPH_DAYS[day.weekday()]],
-                       firstDayOfWeek="monday")
+        days = repeat.weekdays or (DAY_CODES[day.weekday()],)
+        pattern.update(daysOfWeek=[GRAPH_DAYS[DAY_CODES.index(weekday)] for weekday in days],
+                       firstDayOfWeek=GRAPH_DAYS[DAY_CODES.index(repeat.week_start)])
     if pattern["type"] in ("absoluteMonthly", "absoluteYearly"):
         pattern["dayOfMonth"] = day.day
     if pattern["type"] == "absoluteYearly":
@@ -107,12 +159,25 @@ def graph_repeat_rule(recurrence, due):
         return None
     repeat_range = recurrence.get("range")
     pattern = recurrence.get("pattern")
-    if due and isinstance(repeat_range, dict) and repeat_range.get("type") == "noEnd" and isinstance(pattern, dict):
-        for rule, _name in REPEAT_CHOICES[1:]:
-            expected = graph_repeat(rule, due)["pattern"]
-            days = expected.pop("daysOfWeek", ())
-            expected.pop("firstDayOfWeek", None)
-            if all(pattern.get(key) == value for key, value in expected.items()):
-                if not days or set(pattern.get("daysOfWeek") or ()) == set(days):
-                    return rule
-    return GRAPH_CUSTOM
+    if not due or not isinstance(repeat_range, dict) or repeat_range.get("type") != "noEnd" or not isinstance(pattern, dict):
+        return GRAPH_CUSTOM
+    frequency = next((name for name, kind in GRAPH_FREQUENCIES.items() if kind == pattern.get("type")), None)
+    interval = pattern.get("interval")
+    if not frequency or not isinstance(interval, int) or interval < 1:
+        return GRAPH_CUSTOM
+    day = date.fromisoformat(due)
+    if frequency in ("MONTHLY", "YEARLY") and pattern.get("dayOfMonth") != day.day:
+        return GRAPH_CUSTOM
+    if frequency == "YEARLY" and pattern.get("month") != day.month:
+        return GRAPH_CUSTOM
+    if frequency != "WEEKLY":
+        return RepeatPattern(frequency, interval).rule()
+    days = pattern.get("daysOfWeek")
+    week_start = pattern.get("firstDayOfWeek", "monday")
+    if not isinstance(days, list) or not days or any(value not in GRAPH_DAYS for value in days) or week_start not in GRAPH_DAYS:
+        return GRAPH_CUSTOM
+    weekdays = tuple(code for code, name in zip(DAY_CODES, GRAPH_DAYS) if name in days)
+    start = DAY_CODES[GRAPH_DAYS.index(week_start)] if interval > 1 else "MO"
+    if interval == 1 and weekdays == (DAY_CODES[day.weekday()],):
+        weekdays = ()
+    return RepeatPattern(frequency, interval, weekdays, start).rule()

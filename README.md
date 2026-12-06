@@ -51,7 +51,8 @@ Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
 as single-level checklist items with a title and completion state.
 
 Use **Repeat** below the due date to set daily, weekday, weekly, monthly, or
-yearly repeats. The repeat icon marks the series in task lists. Local and
+yearly repeats. **Custom…** lets you set the interval and choose days for a
+weekly repeat. The repeat icon marks the series in task lists. Local and
 CalDAV tasks advance to the next date when completed. Microsoft To Do advances
 its series when the completion syncs.
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .providers import SyncError, caldav_repeat_start, parse_ical
-from .recurrence import REPEAT_CHOICES, RepeatError, graph_repeat_rule, next_occurrence, repeat_due, shift_reminder
+from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat_rule, next_occurrence, repeat_due, repeat_pattern, shift_reminder
 
 
 FIELDS = ("title", "notes", "due", "reminder", "priority", "completed", "recurrence")
@@ -86,18 +86,18 @@ class Store:
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
-            if "recurrence" not in columns and "raw" in columns:
-                self.restore_cached_repeats(db)
+            if "raw" in columns:
+                self.restore_cached_repeats(db, custom_only="recurrence" in columns)
             list_columns = {row["name"] for row in db.execute("PRAGMA table_info(lists)")}
             for name in ("hidden", "favorite"):
                 if name not in list_columns:
                     db.execute(f"ALTER TABLE lists ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
-    def restore_cached_repeats(db):
-        rows = db.execute("""SELECT tasks.id, tasks.raw, tasks.due, accounts.kind FROM tasks
+    def restore_cached_repeats(db, *, custom_only=False):
+        rows = db.execute("""SELECT tasks.id, tasks.raw, tasks.due, tasks.recurrence, accounts.kind FROM tasks
             JOIN lists ON lists.id=tasks.list_id JOIN accounts ON accounts.id=lists.account_id
-            WHERE tasks.raw IS NOT NULL""").fetchall()
+            WHERE tasks.raw IS NOT NULL AND (?=0 OR tasks.recurrence=?)""", (int(custom_only), GRAPH_CUSTOM)).fetchall()
         for task in rows:
             try:
                 if task["kind"] == "microsoft":
@@ -107,7 +107,7 @@ class Store:
                     rule = parse_ical(task["raw"], "", "")["recurrence"]
             except (SyncError, TypeError, ValueError):
                 continue
-            if rule:
+            if rule and rule != task["recurrence"]:
                 db.execute("UPDATE tasks SET recurrence=? WHERE id=?", (rule, task["id"]))
 
     @contextmanager
@@ -246,7 +246,7 @@ class Store:
             rule = updates.get("recurrence", current["recurrence"])
             due = updates.get("due", current["due"])
             caldav = current["account_kind"] in ("caldav", "tasksorg")
-            if "recurrence" in updates and rule not in dict(REPEAT_CHOICES):
+            if "recurrence" in updates and rule is not None and repeat_pattern(rule) is None:
                 raise RepeatError("Choose a supported repeat pattern.")
             if caldav and ("recurrence" in updates or rule and "due" in updates):
                 caldav_repeat_start(current["raw"], due)

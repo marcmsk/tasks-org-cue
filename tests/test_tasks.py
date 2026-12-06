@@ -211,6 +211,19 @@ class StoreTest(unittest.TestCase):
         self.assertEqual({row["title"]: row["recurrence"] for row in upgraded.tasks()},
                          {"Take a walk": WEEKDAYS, "Train tickets": "FREQ=MONTHLY"})
 
+    def test_existing_microsoft_custom_repeat_becomes_editable_offline(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        due = "2026-12-07"
+        rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"
+        self.store.reconcile(list_id, [graph_task({"id": "walk", "title": "Take a walk",
+                                                  "dueDateTime": {"dateTime": due + "T00:00:00"},
+                                                  "recurrence": graph_repeat(rule, due)})])
+        with self.store.db() as db:
+            db.execute("UPDATE tasks SET recurrence=? WHERE list_id=?", (GRAPH_CUSTOM, list_id))
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.tasks()[0]["recurrence"], rule)
+
     def test_local_subtasks_persist_and_delete_as_a_branch(self):
         parent = self.store.add_task("inbox", "Parent")
         child = self.store.add_subtask(parent, "Child")
@@ -485,11 +498,26 @@ class ProviderTest(unittest.TestCase):
         weekly = graph_fields(dict(task, recurrence="FREQ=WEEKLY"))["recurrence"]
         self.assertEqual(weekly["pattern"]["daysOfWeek"], ["monday"])
         self.assertEqual(weekly["range"], {"type": "noEnd", "startDate": due})
-        custom = {"pattern": {"type": "daily", "interval": 3}, "range": {"type": "noEnd", "startDate": due}}
+        custom = {"pattern": {"type": "relativeMonthly", "interval": 1, "daysOfWeek": ["monday"], "index": "second"},
+                  "range": {"type": "noEnd", "startDate": due}}
         task = graph_task(dict(original, recurrence=custom))
         self.assertEqual(task["recurrence"], GRAPH_CUSTOM)
         self.assertEqual(graph_fields(dict(task, title="Walk the dog")), {"title": "Walk the dog"})
         self.assertEqual(graph_fields(dict(task, recurrence=None)), {"recurrence": None})
+
+    def test_custom_weekly_repeat_round_trips_through_microsoft_and_advances_on_selected_days(self):
+        due = "2026-12-07"
+        custom = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"
+        native = graph_repeat(custom, due)
+        self.assertEqual(native["pattern"], {"type": "weekly", "interval": 2,
+                                             "daysOfWeek": ["monday", "wednesday"], "firstDayOfWeek": "monday"})
+        downloaded = graph_task({"id": "walk", "title": "Take a walk", "dueDateTime": {"dateTime": due + "T00:00:00"},
+                                 "recurrence": native})
+        self.assertEqual(downloaded["recurrence"], custom)
+        monday = date.fromisoformat(due)
+        wednesday = date(2026, 12, 9)
+        self.assertEqual(next_occurrence(custom, due, today=monday), ("2026-12-09", custom))
+        self.assertEqual(next_occurrence(custom, wednesday.isoformat(), today=wednesday), ("2026-12-21", custom))
 
     def test_microsoft_online_account_uses_only_the_selected_gnome_token(self):
         def fixture(identifier, provider):

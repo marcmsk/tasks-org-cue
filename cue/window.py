@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from .recurrence import REPEAT_CHOICES, repeat_preset
+from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
 
 
 def box(vertical=False, spacing=0, **kwargs):
@@ -758,6 +758,91 @@ class Window(Adw.ApplicationWindow):
         row.add_suffix(clear)
         return row, button
 
+    def repeat_row(self, rule, due):
+        row = Adw.ActionRow(title="Repeat")
+        button = Gtk.MenuButton(label=repeat_description(rule, due.stamp), valign=Gtk.Align.CENTER, can_shrink=True)
+        button.repeat_rule = rule
+        popover = Gtk.Popover()
+        choices = margins(box(True, 2), 5)
+        popover.set_child(choices)
+        button.set_popover(popover)
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+
+        def display(recurrence):
+            button.repeat_rule = recurrence
+            button.set_label(repeat_description(recurrence, due.stamp))
+            popover.popdown()
+
+        for value, name in REPEAT_CHOICES:
+            option = Gtk.Button(label=name)
+            option.add_css_class("flat")
+            option.get_child().set_xalign(0)
+            option.connect("clicked", lambda _, recurrence=value: display(recurrence))
+            choices.append(option)
+        choices.append(Gtk.Separator())
+        custom = Gtk.Button(label="Custom…")
+        custom.add_css_class("flat")
+        custom.get_child().set_xalign(0)
+
+        def open_custom(*_args):
+            popover.popdown()
+            self.custom_repeat(button.repeat_rule, due.stamp, display)
+
+        custom.connect("clicked", open_custom)
+        choices.append(custom)
+        return row, button
+
+    def custom_repeat(self, rule, due, apply):
+        pattern = repeat_pattern(rule) or RepeatPattern("DAILY")
+        anchor = date.fromisoformat(due) if due else date.today()
+        dialog = Adw.AlertDialog(heading="Custom Repeat")
+        fields = Adw.PreferencesGroup()
+        interval = Adw.SpinRow.new(Gtk.Adjustment(value=pattern.interval, lower=1,
+                                    upper=max(999, pattern.interval), step_increment=1, page_increment=10), 1, 0)
+        interval.set_title("Repeat Every")
+        fields.add(interval)
+        frequency = Adw.ComboRow(title="Frequency", model=Gtk.StringList.new(["Days", "Weeks", "Months", "Years"]),
+                                 selected=FREQUENCIES.index(pattern.frequency))
+        fields.add(frequency)
+        weekly = box(True, 8, margin_top=12)
+        weekly.append(label("Days of the Week", "heading"))
+        days = box(spacing=4, homogeneous=True)
+        selected = pattern.weekdays or (DAY_CODES[anchor.weekday()],)
+        toggles = {}
+        for index, code in enumerate(DAY_CODES):
+            toggle = Gtk.ToggleButton(label=calendar.day_abbr[index], active=code in selected,
+                                      tooltip_text=calendar.day_name[index], hexpand=True)
+            days.append(toggle)
+            toggles[code] = toggle
+        weekly.append(days)
+        fields.add(weekly)
+        dialog.set_extra_child(fields)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("apply", "Apply")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("apply")
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+
+        def update(*_args):
+            is_weekly = FREQUENCIES[frequency.get_selected()] == "WEEKLY"
+            weekly.set_visible(is_weekly)
+            dialog.set_response_enabled("apply", not is_weekly or any(toggle.get_active() for toggle in toggles.values()))
+
+        frequency.connect("notify::selected", update)
+        for toggle in toggles.values():
+            toggle.connect("toggled", update)
+        update()
+
+        def response(_dialog, result):
+            if result == "apply":
+                unit = FREQUENCIES[frequency.get_selected()]
+                weekdays = tuple(code for code, toggle in toggles.items() if toggle.get_active()) if unit == "WEEKLY" else ()
+                apply(RepeatPattern(unit, int(interval.get_value()), weekdays, pattern.week_start).rule())
+
+        dialog.connect("response", response)
+        dialog.present(self)
+
     def time_row(self, reminder):
         value = reminder.strftime("%H:%M") if reminder else "09:00"
         row = Adw.EntryRow(title="Reminder time (HH:MM)", text=value)
@@ -829,15 +914,8 @@ class Window(Adw.ApplicationWindow):
         if not microsoft_step:
             due_row, due = self.date_row("Due date", task["due"])
             fields.add(due_row)
-            repeat_choices = list(REPEAT_CHOICES)
-            preset = repeat_preset(task["recurrence"], task["due"])
-            repeat_index = next((idx for idx, (rule, _) in enumerate(repeat_choices) if rule == preset),
-                                len(repeat_choices))
-            if repeat_index == len(repeat_choices):
-                repeat_choices.append((task["recurrence"], "Custom"))
-            repeat = Adw.ComboRow(title="Repeat", model=Gtk.StringList.new([name for _, name in repeat_choices]),
-                                  selected=repeat_index)
-            fields.add(repeat)
+            repeat_field, repeat = self.repeat_row(task["recurrence"], due)
+            fields.add(repeat_field)
             reminder_time = local_time(task["reminder"]) if task["reminder"] else None
             reminder_row, reminder = self.date_row("Reminder date", reminder_time.date().isoformat() if reminder_time else None)
             fields.add(reminder_row)
@@ -894,10 +972,8 @@ class Window(Adw.ApplicationWindow):
                             time.grab_focus()
                             return
                 buf = notes.get_buffer()
-                selection = repeat.get_selected()
-                recurrence = task["recurrence"] if selection == repeat_index else repeat_choices[selection][0]
                 changes.update(notes=buf.get_text(*buf.get_bounds(), False), due=due.stamp,
-                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=recurrence)
+                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=repeat.repeat_rule)
             changes = {key: value for key, value in changes.items() if task[key] != value}
             if not self.app.change_task(task["id"], changes):
                 return
