@@ -5,17 +5,27 @@ through PyGObject, SQLite for offline storage, and the desktop keyring for crede
 
 ## Screenshots
 
+The screenshots use sample tasks and accounts.
+
 ### Today in dark mode
 
-![Cue's Today view with a sidebar calendar, overdue tasks, and colored priority and list labels.](docs/screenshots/cue-today-dark.png)
+![Today with calendar workload marks, Favorites and their sidebar controls, recurring tasks, colored labels, and a collapsed Completed section.](docs/screenshots/cue-today-dark.png)
 
 ### Upcoming in light mode
 
-![Cue's Upcoming view grouping tasks by due date across personal, work, and home lists.](docs/screenshots/cue-upcoming-light.png)
+![Upcoming tasks grouped by due date, with colored list labels and the account's add and collapse controls on hover.](docs/screenshots/cue-upcoming-light.png)
 
-### Task details and subtasks
+### Live search and task details
 
-![Cue's task editor beside the Personal list, showing a reminder time, priority, subtasks, and notes.](docs/screenshots/cue-task-details-dark.png)
+![The Home list filtered by “water,” with a recurring task's reminder, priority, subtasks, and notes open alongside the results.](docs/screenshots/cue-task-details-dark.png)
+
+### Custom Repeat
+
+![The Custom Repeat dialog with a two-week interval and Wednesday and Sunday selected.](docs/screenshots/cue-custom-repeat-light.png)
+
+### Sync status
+
+![A Microsoft To Do sync in progress, with the percentage, next sync time, account status, and Stop Sync button visible.](docs/screenshots/cue-sync-status-dark.png)
 
 ## Run on GNOME
 
