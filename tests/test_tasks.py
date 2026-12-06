@@ -2,13 +2,14 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 from cue import online_accounts
-from cue.providers import CalDAV, Microsoft, ResponseError, SyncError, graph_checklist, graph_fields, graph_task
+from cue.providers import CalDAV, Microsoft, ResponseError, SyncError, SyncStopped, graph_checklist, graph_fields, graph_task
 from cue.providers import parse_ical, render_ical
 from cue.store import Store
 from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
@@ -187,11 +188,11 @@ class StoreTest(unittest.TestCase):
             provider = Microsoft("app", "fixture", lambda *_: None)
         progress_reports = []
 
-        def progress(account_id, message, refresh):
-            self.assertEqual(account_id, "ms")
-            if refresh:
+        def progress(update):
+            self.assertEqual(update.account_id, "ms")
+            if update.refresh:
                 self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
-            progress_reports.append((message, [item["title"] for item in self.store.tasks()]))
+            progress_reports.append((update.message, [item["title"] for item in self.store.tasks()]))
 
         def tasks(remote_id, **_options):
             self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
@@ -287,6 +288,49 @@ class StoreTest(unittest.TestCase):
             _, status = sync_account(self.store, account, provider=provider, remote_lists=[("work", "Work")])
         self.assertIn("Cue will retry sync", status)
         self.assertEqual([row["title"] for row in self.store.tasks()], ["First page task"])
+
+    def test_stop_does_not_fetch_more_pages_and_saves_downloaded_tasks(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        account = self.store.accounts()[0]
+        provider = Microsoft(None, None, None, access_token="fixture")
+        cancel = Event()
+
+        def first_page(*_args):
+            cancel.set()
+            return {"value": [{"id": "first", "title": "First page task"}], "@odata.nextLink": "page-two"}
+
+        with patch.object(provider, "api", side_effect=first_page) as api, self.assertRaises(SyncStopped):
+            sync_account(self.store, account, provider=provider, remote_lists=[("work", "Work")], cancelled=cancel)
+        api.assert_called_once()
+        self.assertEqual(self.store.accounts()[0]["message"], "Sync stopped")
+        self.assertEqual([row["title"] for row in self.store.tasks()], ["First page task"])
+
+    def test_stop_finishes_recording_an_accepted_caldav_write(self):
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        account = self.store.accounts()[0]
+        href = "https://example.test/tasks/"
+        list_id = self.store.upsert_remote_list("dav", href, "Tasks")
+        first = self.store.add_task(list_id, "First queued task")
+        second = self.store.add_task(list_id, "Second queued task")
+        provider = CalDAV(account["endpoint"], account["username"], "fixture")
+        cancel = Event()
+        writes = {}
+
+        def request(method, url, _headers, body):
+            if method == "REPORT":
+                return b'<d:multistatus xmlns:d="DAV:"/>', {}
+            if method == "PUT":
+                writes[url] = body
+                cancel.set()
+                return b"", {}
+            self.assertEqual(method, "GET")
+            return writes[url], {"ETag": '"uploaded"'}
+
+        with patch("cue.providers.request", side_effect=request) as api, self.assertRaises(SyncStopped):
+            sync_account(self.store, account, provider=provider, remote_lists=[(href, "Tasks")], cancelled=cancel)
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["REPORT", "PUT", "GET"])
+        self.assertFalse(self.store.task(first)["dirty"])
+        self.assertTrue(self.store.task(second)["dirty"])
 
     def test_microsoft_rate_limit_stops_writes_and_backs_off(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")

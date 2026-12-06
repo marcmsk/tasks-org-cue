@@ -27,6 +27,15 @@ class SyncError(Exception):
     pass
 
 
+class SyncStopped(Exception):
+    pass
+
+
+def check_sync_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise SyncStopped
+
+
 class ResponseError(SyncError):
     def __init__(self, status, headers):
         self.status = status
@@ -287,6 +296,7 @@ class CalDAV:
     def __init__(self, endpoint, username, password):
         self.endpoint = endpoint
         self.origin = origin(endpoint)
+        self.cancelled = None
         credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
         self.headers = {"Authorization": f"Basic {credentials}"}
 
@@ -296,8 +306,10 @@ class CalDAV:
             raise SyncError("The CalDAV server redirected to a different origin. Enter its final URL.")
         return url
 
-    def fetch(self, method, url, body=None, headers=None):
+    def fetch(self, method, url, body=None, headers=None, *, cancellable=True):
         for _attempt in range(4):
+            if cancellable:
+                check_sync_cancelled(self.cancelled)
             try:
                 return request(method, self.url(url), self.headers | (headers or {}), body)
             except ResponseError as error:
@@ -409,13 +421,14 @@ class CalDAV:
         except ResponseError as error:
             if error.status != 412 or task["remote_id"]:
                 raise
-            existing, headers = self.fetch("GET", href)
+            existing, headers = self.fetch("GET", href, cancellable=False)
             uploaded = parse_ical(existing.decode(), href, headers.get("ETag"))
             props, _ = task_properties(calendar_lines(uploaded["raw"]))
             if props.get("UID", ("", ""))[1] == task["id"] + "@cue":
                 return uploaded
             raise
-        existing, headers = self.fetch("GET", href)
+        # Confirm a successful PUT even when a stop was requested during the write.
+        existing, headers = self.fetch("GET", href, cancellable=False)
         return parse_ical(existing.decode(), href, headers.get("ETag"))
 
 
@@ -554,8 +567,10 @@ class Microsoft:
             access_token = tokens["access_token"]
         self.headers = {"Authorization": "Bearer " + access_token}
         self.expand_checklist = True
+        self.cancelled = None
 
     def api(self, method, path, values=None):
+        check_sync_cancelled(self.cancelled)
         url = urljoin(GRAPH, path)
         if origin(url) != origin(GRAPH) or not urlsplit(url).path.startswith("/v1.0/"):
             raise SyncError("Microsoft returned an invalid pagination link.")
@@ -566,6 +581,7 @@ class Microsoft:
     def pages(self, path):
         seen = set()
         while path:
+            check_sync_cancelled(self.cancelled)
             if path in seen:
                 raise SyncError("Microsoft returned a repeated pagination link.")
             seen.add(path)
@@ -580,7 +596,7 @@ class Microsoft:
         created = self.api("POST", "me/todo/lists", {"displayName": name})
         return created["id"], created["displayName"]
 
-    def tasks(self, list_id, *, cached_checklists=None, publish=None):
+    def tasks(self, list_id, *, cached_checklists=None, publish=None, checklist_progress=None):
         base = f"me/todo/lists/{quote(list_id, safe='')}/tasks"
         tasks = []
         try:
@@ -594,7 +610,7 @@ class Microsoft:
                     tasks.clear()
             if not self.expand_checklist:
                 tasks.extend(self.pages(base))
-        except SyncError:
+        except (SyncError, SyncStopped):
             if publish and tasks:
                 publish([graph_task(item) for item in tasks], {})
             raise
@@ -621,7 +637,11 @@ class Microsoft:
         downloaded = []
         versions = {}
         try:
-            for parent, checked, next_page in remaining:
+            total = len(remaining)
+            for position, (parent, checked, next_page) in enumerate(remaining):
+                check_sync_cancelled(self.cancelled)
+                if checklist_progress and position % 25 == 0:
+                    checklist_progress(position, total)
                 parent_id = parent["remote_id"]
                 version = parent["remote_version"]
                 cached = cached_checklists.get(parent_id) if cached_checklists else None
@@ -641,6 +661,8 @@ class Microsoft:
         finally:
             if publish and versions:
                 publish(downloaded, versions)
+        if checklist_progress:
+            checklist_progress(total, total)
         return result
 
     def write(self, list_id, task, remote):
