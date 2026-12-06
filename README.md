@@ -51,7 +51,8 @@ Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
 as single-level checklist items with a title and completion state.
 
 Use **Repeat** below the due date to set daily, weekday, weekly, monthly, or
-yearly repeats. The repeat icon marks the series in task lists. Local and
+yearly repeats. **Custom…** lets you set the interval and choose days for a
+weekly repeat. The repeat icon marks the series in task lists. Local and
 CalDAV tasks advance to the next date when completed. Microsoft To Do advances
 its series when the completion syncs.
 
@@ -73,9 +74,10 @@ Emblems** to see a badge for uncleared GNOME notifications.
   Work or school accounts can be subject to their organization's consent policy.
   GNOME manages the credentials for this connection.
 
-**Menu → Sync Status…** shows live list progress, the last result, and any
-scheduled retry. **Stop Sync** lets the current request finish and pauses
+**Menu → Sync Status…** shows live list progress, the last result, and when
+Cue will sync next. **Stop Sync** lets the current request finish and pauses
 automatic sync until you choose **Sync Now** or restart Cue.
+Turn **Show Sync Indicator** on or off under **Preferences → Appearance**.
 
 Use an account's **Remove from Cue**
 button to disconnect it locally. Choose **Keep Local Copy** to keep its
@@ -87,7 +89,18 @@ Right-click a sidebar list or use its gear menu to change its color. Today and
 Upcoming show that list's name and color next to each task. Use the eye button
 to hide a list from the sidebar and combined views. **Menu → Show Hidden Lists**
 reveals hidden lists so you can open or restore them individually.
-To create a list, hover over its account heading and click **+**.
+Use the search field above the tasks to filter the current view by title or
+notes. Choose **All Tasks** to search across lists. Press **Ctrl+F** to focus
+the field.
+
+Star a list to move it to **Favorites**. Hover over an account heading to
+reveal its sign-in name, the **+** button, and the arrow for collapsing its
+lists.
+
+Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
+whether the section is collapsed.
+
+When Cue reopens, it restores the last selected list or view.
 
 ### Optional direct Microsoft sign-in for distributors
 

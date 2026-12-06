@@ -1,11 +1,11 @@
 import calendar
 import json
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from .recurrence import REPEAT_CHOICES, repeat_preset
+from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
 
 
 def box(vertical=False, spacing=0, **kwargs):
@@ -50,7 +50,12 @@ def empty(container):
 
 def short_date(value):
     day = date.fromisoformat(value)
-    return "Today" if day == date.today() else day.strftime("%a %d %b")
+    today = date.today()
+    if day == today:
+        return "Today"
+    if day == today + timedelta(days=1):
+        return "Tomorrow"
+    return day.strftime("%a %d %b")
 
 
 def local_time(stamp):
@@ -58,9 +63,9 @@ def local_time(stamp):
 
 
 CSS = """
-.cue-sidebar { background: var(--sidebar-bg-color); }
+.cue-sidebar { --cue-sidebar-color: var(--sidebar-bg-color); background: var(--cue-sidebar-color); }
 .cue-detail { background: var(--secondary-sidebar-bg-color); }
-.cue-dark .cue-sidebar { background: #262628; }
+.cue-dark .cue-sidebar { --cue-sidebar-color: #262628; }
 .cue-dark .cue-detail { background: #252527; }
 .cue-dark .cue-content { background: #1d1d1f; }
 .cue-calendar-day { padding: 0; min-width: 32px; min-height: 34px; border-radius: 8px; font-weight: normal; }
@@ -74,12 +79,17 @@ CSS = """
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
 .cue-sidebar-list { border-radius: 8px; }
+.cue-sidebar-list.cue-sidebar-hover { background: color-mix(in srgb, currentColor 8%, transparent); }
 .cue-sidebar-row.cue-scope-selected, .cue-sidebar-list.cue-scope-selected {
     background: color-mix(in srgb, var(--accent-bg-color) 38%, transparent);
 }
+.cue-sidebar-list > button.cue-sidebar-row:hover,
 .cue-sidebar-list.cue-scope-selected > button.cue-sidebar-row { background: transparent; }
 button.cue-sidebar-control, menubutton.cue-sidebar-control > button { opacity: 0; }
 .cue-sidebar-control, .cue-sidebar-control > button { min-width: 24px; min-height: 26px; padding: 0 3px; }
+.cue-account-name-fade {
+    background-image: linear-gradient(to right, alpha(var(--cue-sidebar-color), 0), var(--cue-sidebar-color));
+}
 .cue-sidebar-hover button.cue-sidebar-control, .cue-sidebar-hover menubutton.cue-sidebar-control > button,
 button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > button:focus-visible,
 .cue-hidden-list .cue-list-visibility { opacity: 1; }
@@ -201,13 +211,21 @@ class Window(Adw.ApplicationWindow):
         self.set_size_request(375, 420)
         self.app = app
         self.store = app.store
-        self.scope = "today"
-        self.day = date.today()
+        saved = self.store.setting("last-task-view", {})
+        scope = saved.get("scope", "today")
+        self.scope = tuple(scope) if isinstance(scope, list) else scope
+        self.day = None
+        if self.scope == "today":
+            self.day = date.today()
+        elif self.scope == "date":
+            self.day = date.fromisoformat(saved["date"])
         self.task_id = None
         self.cache = []
         self.tasks_by_id = {}
         self.children = {}
         self.categories = {}
+        self.collapsed_groups = set(self.store.setting("collapsed-list-groups", []))
+        self.completed_collapsed = self.store.setting("completed-collapsed", False)
         self.subtask_rows = None
         self.day_stamp = date.today()
         self.connect("close-request", self.close_window)
@@ -221,13 +239,13 @@ class Window(Adw.ApplicationWindow):
         view.add_top_bar(header)
         self.sidebar_toggle = icon_button("sidebar-show-symbolic", "Toggle sidebar", self.toggle_sidebar)
         header.pack_start(self.sidebar_toggle)
-        self.search_toggle = Gtk.ToggleButton(icon_name="system-search-symbolic", tooltip_text="Search")
-        self.search_toggle.add_css_class("flat")
-        header.pack_end(self.search_toggle)
         menu = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Menu",
                               menu_model=app.main_menu())
         menu.add_css_class("flat")
         header.pack_end(menu)
+        self.sync_indicator = Gtk.Spinner(valign=Gtk.Align.CENTER, tooltip_text="Syncing tasks…")
+        header.pack_end(self.sync_indicator)
+        self.update_sync_indicator()
 
         self.left = Adw.OverlaySplitView(min_sidebar_width=245, max_sidebar_width=290,
                                          sidebar_width_fraction=0.25, enable_show_gesture=True)
@@ -255,23 +273,21 @@ class Window(Adw.ApplicationWindow):
         main = box(True)
         main.add_css_class("cue-content")
         self.right.set_content(main)
-        self.search_bar = Gtk.SearchBar()
-        self.search = Gtk.SearchEntry(placeholder_text="Search tasks")
-        self.search.connect("search-changed", lambda *_: self.render_tasks())
-        self.search_bar.set_child(self.search)
-        self.search_bar.connect_entry(self.search)
-        main.append(self.search_bar)
-        self.search_toggle.bind_property("active", self.search_bar, "search-mode-enabled",
-                                         flags=GObject.BindingFlags.BIDIRECTIONAL)
-        self.search_bar.connect("notify::search-mode-enabled", lambda *_: self.render_tasks())
-        self.search_bar.set_key_capture_widget(self)
-        page = Adw.Clamp(maximum_size=860, tightening_threshold=520)
-        self.content = margins(box(True, 12), 20)
+        task_header = Adw.Clamp(maximum_size=860, tightening_threshold=520)
+        title_block = margins(box(True, 10), 20)
+        title_block.set_margin_bottom(0)
         self.title = label("Today", "title-1")
-        self.content.append(self.title)
-        self.task_groups = box(True, 14)
-        self.content.append(self.task_groups)
-        page.set_child(self.content)
+        title_block.append(self.title)
+        self.search = Gtk.SearchEntry(placeholder_text="Filter tasks…")
+        self.search.connect("search-changed", lambda *_: self.render_tasks())
+        self.search.connect("stop-search", lambda entry: entry.set_text(""))
+        title_block.append(self.search)
+        task_header.set_child(title_block)
+        main.append(task_header)
+        page = Adw.Clamp(maximum_size=860, tightening_threshold=520)
+        self.task_groups = margins(box(True, 14), 20)
+        self.task_groups.set_margin_top(12)
+        page.set_child(self.task_groups)
         main.append(scrolled(page))
         quick = margins(box(spacing=6), 12)
         self.quick = Gtk.Entry(hexpand=True, placeholder_text="Add a task…")
@@ -302,6 +318,11 @@ class Window(Adw.ApplicationWindow):
             self.remove_css_class("cue-dark")
         self.calendar.queue_draw()
 
+    def update_sync_indicator(self):
+        active = self.app.sync_cancelled is not None and self.store.setting("show-sync-indicator", True)
+        self.sync_indicator.set_spinning(active)
+        self.sync_indicator.set_visible(active)
+
     def sidebar_size_changed(self, split, _prop):
         split.set_show_sidebar(not split.get_collapsed())
 
@@ -314,6 +335,12 @@ class Window(Adw.ApplicationWindow):
     def close_window(self, *_):
         self.app.closing_window(self)
         return False
+
+    def save_view(self):
+        view = {"scope": self.scope}
+        if self.scope == "date":
+            view["date"] = self.day.isoformat()
+        self.store.set_setting("last-task-view", view)
 
     def select_day(self, day):
         self.day = day
@@ -390,12 +417,20 @@ class Window(Adw.ApplicationWindow):
         widget = button if item is None else self.list_sidebar_row(button, item)
         if self.scope == key:
             widget.add_css_class("cue-scope-selected")
-        self.navigation.append(widget)
+        return widget
 
-    def reveal_sidebar_controls(self, widget):
+    def reveal_sidebar_controls(self, widget, changed=None):
+        def hover(inside):
+            if inside:
+                widget.add_css_class("cue-sidebar-hover")
+            else:
+                widget.remove_css_class("cue-sidebar-hover")
+            if changed:
+                changed(inside)
+
         motion = Gtk.EventControllerMotion()
-        motion.connect("enter", lambda *_: widget.add_css_class("cue-sidebar-hover"))
-        motion.connect("leave", lambda *_: widget.remove_css_class("cue-sidebar-hover"))
+        motion.connect("enter", lambda *_: hover(True))
+        motion.connect("leave", lambda *_: hover(False))
         widget.add_controller(motion)
 
     def list_sidebar_row(self, button, item):
@@ -408,8 +443,10 @@ class Window(Adw.ApplicationWindow):
             row.add_css_class("cue-hidden-list")
         action_target = GLib.Variant("s", item["id"])
         visibility_label = "Unhide List" if hidden else "Hide List"
+        favorite_label = "Remove from Favorites" if item["favorite"] else "Add to Favorites"
         menu = Gio.Menu()
-        for title, action in (("List Color…", "app.list-color"), (visibility_label, "app.toggle-list-hidden")):
+        for title, action in (("List Color…", "app.list-color"), (visibility_label, "app.toggle-list-hidden"),
+                              (favorite_label, "app.toggle-list-favorite")):
             entry = Gio.MenuItem.new(title, None)
             entry.set_action_and_target_value(action, action_target)
             menu.append_item(entry)
@@ -424,44 +461,92 @@ class Window(Adw.ApplicationWindow):
         visibility.add_css_class("cue-sidebar-control")
         visibility.add_css_class("cue-list-visibility")
         row.append(visibility)
+        star = icon_button("starred-symbolic" if item["favorite"] else "non-starred-symbolic", favorite_label)
+        star.set_action_target_value(action_target)
+        star.set_action_name("app.toggle-list-favorite")
+        star.set_valign(Gtk.Align.CENTER)
+        star.add_css_class("cue-sidebar-control")
+        row.append(star)
         click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
         click.connect("pressed", lambda *_: gear.popup())
         button.add_controller(click)
         return row
 
     def sidebar_group(self, title, lists, account=None):
+        group_id = account["id"] if account else "local"
         heading = box(spacing=4)
         heading.set_margin_top(12)
         heading.set_margin_start(8)
-        heading.append(label(title, "heading", "dim-label", hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        name = label(title, "heading", "dim-label", single_line_mode=True, ellipsize=Pango.EllipsizeMode.END)
+        identity = account["username"] if account else ""
+        title_overlay = Gtk.Overlay(child=name, hexpand=True)
+        fade = Gtk.Box(width_request=22, halign=Gtk.Align.END, can_target=False, visible=False)
+        fade.add_css_class("cue-account-name-fade")
+        title_overlay.add_overlay(fade)
+        heading.append(title_overlay)
         add = icon_button("list-add-symbolic", f"Add List to {title}", lambda *_: self.app.new_list(account))
         add.add_css_class("cue-sidebar-control")
         heading.append(add)
-        self.reveal_sidebar_controls(heading)
+
+        def hover(inside):
+            show_identity = bool(inside and identity and identity != title)
+            name.set_label(identity if show_identity else title)
+            name.set_tooltip_text(identity if show_identity else None)
+            fade.set_visible(show_identity)
+
+        self.reveal_sidebar_controls(heading, hover)
         self.navigation.append(heading)
+        body = box(True, 2)
         for item in lists:
-            if self.show_hidden or item["id"] not in self.hidden_lists:
-                self.sidebar_row(item["name"], item["id"], item=item)
+            body.append(self.sidebar_row(item["name"], item["id"], item=item))
+        if account and (tags := self.categories.get(group_id)):
+            tag_title = label("Categories", "caption", "dim-label")
+            tag_title.set_margin_start(10)
+            body.append(tag_title)
+            for tag in sorted(tags, key=str.casefold):
+                body.append(self.sidebar_row(tag, (group_id, tag), "bookmark-new-symbolic"))
+        self.navigation.append(body)
+
+        def set_expanded():
+            expanded = group_id not in self.collapsed_groups
+            body.set_visible(expanded)
+            collapse.set_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+            collapse.set_tooltip_text("Collapse Lists" if expanded else "Expand Lists")
+            collapse.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+
+        def toggle(*_args):
+            self.collapsed_groups.symmetric_difference_update({group_id})
+            self.store.set_setting("collapsed-list-groups", sorted(self.collapsed_groups))
+            set_expanded()
+
+        collapse = icon_button("pan-down-symbolic", "Collapse Lists", toggle)
+        collapse.add_css_class("cue-sidebar-control")
+        collapse.set_sensitive(body.get_first_child() is not None)
+        heading.append(collapse)
+        set_expanded()
 
     def render_sidebar(self):
         empty(self.navigation)
         for text, key, icon in [("Today", "today", "x-office-calendar-symbolic"),
                                 ("Upcoming", "upcoming", "go-next-symbolic"),
                                 ("All Tasks", "all", "view-list-symbolic")]:
-            self.sidebar_row(text, key, icon)
+            self.navigation.append(self.sidebar_row(text, key, icon))
         reminders_visible = any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
         if self.scope == "reminders" or reminders_visible:
-            self.sidebar_row("Reminders", "reminders", "alarm-symbolic")
-        self.sidebar_group("On This Device", [item for item in self.lists if not item["account_id"]])
+            self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
+        visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
+        if favorites := [item for item in visible if item["favorite"]]:
+            heading = label("Favorites", "heading", "dim-label")
+            heading.set_margin_start(8)
+            heading.set_margin_top(12)
+            self.navigation.append(heading)
+            for item in favorites:
+                self.navigation.append(self.sidebar_row(item["name"], item["id"], item=item))
+        other_lists = [item for item in visible if not item["favorite"]]
+        self.sidebar_group("On This Device", [item for item in other_lists if not item["account_id"]])
         for account in self.store.accounts():
             account_id = account["id"]
-            self.sidebar_group(account["name"], [item for item in self.lists if item["account_id"] == account_id], account)
-            if tags := self.categories.get(account_id):
-                heading = label("Categories", "caption", "dim-label")
-                heading.set_margin_start(10)
-                self.navigation.append(heading)
-                for tag in sorted(tags, key=str.casefold):
-                    self.sidebar_row(tag, (account_id, tag), "bookmark-new-symbolic")
+            self.sidebar_group(account["name"], [item for item in other_lists if item["account_id"] == account_id], account)
         add_account = icon_button("list-add-symbolic", "Add Account", lambda *_: self.app.add_account())
         add_account.set_halign(Gtk.Align.START)
         self.navigation.append(add_account)
@@ -470,13 +555,13 @@ class Window(Adw.ApplicationWindow):
         empty(self.task_groups)
         self.quick_bar.set_visible(not isinstance(self.scope, tuple))
         today = date.today().isoformat()
-        needle = self.search.get_text().strip().casefold() if self.search_bar.get_search_mode() else ""
+        needle = " ".join(self.search.get_text().casefold().split())
         current_list = self.lists_by_id.get(self.scope)
-        tasks = self.cache if current_list and current_list["hidden"] and not needle else self.visible_tasks
-        show_list_badge = not needle and self.scope in ("today", "upcoming")
+        tasks = self.cache if current_list and current_list["hidden"] else self.visible_tasks
         if needle:
-            name, groups = "Search Results", [("", [t for t in tasks if needle in (t["title"] + " " + t["notes"]).casefold()])]
-        elif self.scope == "today":
+            tasks = [task for task in tasks if needle in " ".join((task["title"] + " " + task["notes"]).casefold().split())]
+        show_list_badge = self.scope in ("today", "upcoming")
+        if self.scope == "today":
             name, groups = "Today", [
                 ("Overdue", [t for t in tasks if t["due"] and t["due"] < today and not t["completed"]]),
                 ("Due Today", [t for t in tasks if t["due"] == today and not t["completed"]]),
@@ -489,37 +574,38 @@ class Window(Adw.ApplicationWindow):
                 if not task["completed"] and task["due"] and task["due"] > today:
                     index.setdefault(task["due"], []).append(task)
             groups = [(short_date(due), items) for due, items in index.items()]
-        elif self.scope == "date":
-            name = self.day.strftime("%A, %d %B")
-            groups = [("", [t for t in tasks if t["due"] == self.day.isoformat()])]
         elif self.scope == "reminders":
             active = {item["id"] for item in self.store.active_reminders()}
             name, groups = "Reminders", [("", [t for t in tasks if t["id"] in active])]
-        elif isinstance(self.scope, tuple):
-            account_id, name = self.scope
-            tagged = self.categories.get(account_id, {}).get(name, set())
-            groups = [("", [task for task in tasks if task["id"] in tagged])]
         else:
-            name = current_list["name"] if current_list else "All Tasks"
-            current = [t for t in tasks if not t["parent_id"] and
-                       (self.scope == "all" or t["list_id"] == self.scope)]
+            if self.scope == "date":
+                name = self.day.strftime("%A, %d %B")
+                day = self.day.isoformat()
+                current = [task for task in tasks if task["due"] == day]
+            elif isinstance(self.scope, tuple):
+                account_id, name = self.scope
+                tagged = self.categories.get(account_id, {}).get(name, set())
+                current = [task for task in tasks if task["id"] in tagged]
+            else:
+                name = current_list["name"] if current_list else "All Tasks"
+                current = [t for t in tasks if (needle or not t["parent_id"]) and
+                           (self.scope == "all" or t["list_id"] == self.scope)]
             groups = [("", [t for t in current if not t["completed"]]),
                       ("Completed", [t for t in current if t["completed"]])]
         self.title.set_label(name)
         for heading, items in groups:
             if not items:
                 continue
-            if heading:
-                self.task_groups.append(label(heading, "heading"))
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
             rows.add_css_class("boxed-list")
-            rows.connect("row-activated", lambda _, row: self.open_task(row.task_id))
+            rows.connect("row-activated", self.toggle_task_details)
+            if heading == "Completed":
+                self.task_groups.append(self.completed_heading(rows, items, show_list_badge))
+            else:
+                if heading:
+                    self.task_groups.append(label(heading, "heading"))
+                self.populate_task_rows(rows, items, show_list_badge)
             self.task_groups.append(rows)
-            for task in items:
-                row = self.task_row(task, show_list_badge=show_list_badge)
-                rows.append(row)
-                if task["id"] == self.task_id and self.right.get_show_sidebar():
-                    row.add_css_class("cue-task-selected")
         if not any(items for _, items in groups):
             syncing = self.app.sync_messages.get(current_list["account_id"]) if current_list and not needle else None
             if syncing:
@@ -530,6 +616,41 @@ class Window(Adw.ApplicationWindow):
                                       description="" if needle else "Use the field below to add a task.")
             page.add_css_class("compact")
             self.task_groups.append(page)
+
+    def populate_task_rows(self, rows, tasks, show_list_badge):
+        for task in tasks:
+            row = self.task_row(task, show_list_badge=show_list_badge)
+            rows.append(row)
+            if task["id"] == self.task_id and self.right.get_show_sidebar():
+                row.add_css_class("cue-task-selected")
+
+    def completed_heading(self, rows, tasks, show_list_badge):
+        content = box(spacing=8)
+        content.append(label("Completed", "heading", hexpand=True))
+        content.append(label(str(len(tasks)), "caption", "dim-label"))
+        arrow = Gtk.Image()
+        content.append(arrow)
+        button = Gtk.Button(child=content)
+        button.add_css_class("flat")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed ({len(tasks)})"])
+
+        def update():
+            expanded = not self.completed_collapsed
+            if expanded and rows.get_first_child() is None:
+                self.populate_task_rows(rows, tasks, show_list_badge)
+            rows.set_visible(expanded)
+            arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+            button.set_tooltip_text("Collapse Completed Tasks" if expanded else "Expand Completed Tasks")
+            button.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+
+        def toggle(_button):
+            self.completed_collapsed = not self.completed_collapsed
+            self.store.set_setting("completed-collapsed", self.completed_collapsed)
+            update()
+
+        button.connect("clicked", toggle)
+        update()
+        return button
 
     def task_row(self, task, *, nested=False, show_list_badge=False):
         row = Gtk.ListBoxRow()
@@ -617,6 +738,12 @@ class Window(Adw.ApplicationWindow):
         self.right.set_show_sidebar(True)
         self.render_tasks()
 
+    def toggle_task_details(self, _list, row):
+        if self.task_id == row.task_id and self.right.get_show_sidebar():
+            self.close_details()
+        else:
+            self.open_task(row.task_id)
+
     def close_details(self, *_):
         self.right.set_show_sidebar(False)
         self.task_id = None
@@ -637,7 +764,7 @@ class Window(Adw.ApplicationWindow):
         group.append(label("Subtasks", "heading"))
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
-        rows.connect("row-activated", lambda _, row: self.open_task(row.task_id))
+        rows.connect("row-activated", self.toggle_task_details)
         group.append(rows)
         self.subtask_rows = rows
         self.render_subtasks()
@@ -690,6 +817,91 @@ class Window(Adw.ApplicationWindow):
         row.add_suffix(button)
         row.add_suffix(clear)
         return row, button
+
+    def repeat_row(self, rule, due):
+        row = Adw.ActionRow(title="Repeat")
+        button = Gtk.MenuButton(label=repeat_description(rule, due.stamp), valign=Gtk.Align.CENTER, can_shrink=True)
+        button.repeat_rule = rule
+        popover = Gtk.Popover()
+        choices = margins(box(True, 2), 5)
+        popover.set_child(choices)
+        button.set_popover(popover)
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+
+        def display(recurrence):
+            button.repeat_rule = recurrence
+            button.set_label(repeat_description(recurrence, due.stamp))
+            popover.popdown()
+
+        for value, name in REPEAT_CHOICES:
+            option = Gtk.Button(label=name)
+            option.add_css_class("flat")
+            option.get_child().set_xalign(0)
+            option.connect("clicked", lambda _, recurrence=value: display(recurrence))
+            choices.append(option)
+        choices.append(Gtk.Separator())
+        custom = Gtk.Button(label="Custom…")
+        custom.add_css_class("flat")
+        custom.get_child().set_xalign(0)
+
+        def open_custom(*_args):
+            popover.popdown()
+            self.custom_repeat(button.repeat_rule, due.stamp, display)
+
+        custom.connect("clicked", open_custom)
+        choices.append(custom)
+        return row, button
+
+    def custom_repeat(self, rule, due, apply):
+        pattern = repeat_pattern(rule) or RepeatPattern("DAILY")
+        anchor = date.fromisoformat(due) if due else date.today()
+        dialog = Adw.AlertDialog(heading="Custom Repeat")
+        fields = Adw.PreferencesGroup()
+        interval = Adw.SpinRow.new(Gtk.Adjustment(value=pattern.interval, lower=1,
+                                    upper=max(999, pattern.interval), step_increment=1, page_increment=10), 1, 0)
+        interval.set_title("Repeat Every")
+        fields.add(interval)
+        frequency = Adw.ComboRow(title="Frequency", model=Gtk.StringList.new(["Days", "Weeks", "Months", "Years"]),
+                                 selected=FREQUENCIES.index(pattern.frequency))
+        fields.add(frequency)
+        weekly = box(True, 8, margin_top=12)
+        weekly.append(label("Days of the Week", "heading"))
+        days = box(spacing=4, homogeneous=True)
+        selected = pattern.weekdays or (DAY_CODES[anchor.weekday()],)
+        toggles = {}
+        for index, code in enumerate(DAY_CODES):
+            toggle = Gtk.ToggleButton(label=calendar.day_abbr[index], active=code in selected,
+                                      tooltip_text=calendar.day_name[index], hexpand=True)
+            days.append(toggle)
+            toggles[code] = toggle
+        weekly.append(days)
+        fields.add(weekly)
+        dialog.set_extra_child(fields)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("apply", "Apply")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("apply")
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+
+        def update(*_args):
+            is_weekly = FREQUENCIES[frequency.get_selected()] == "WEEKLY"
+            weekly.set_visible(is_weekly)
+            dialog.set_response_enabled("apply", not is_weekly or any(toggle.get_active() for toggle in toggles.values()))
+
+        frequency.connect("notify::selected", update)
+        for toggle in toggles.values():
+            toggle.connect("toggled", update)
+        update()
+
+        def response(_dialog, result):
+            if result == "apply":
+                unit = FREQUENCIES[frequency.get_selected()]
+                weekdays = tuple(code for code, toggle in toggles.items() if toggle.get_active()) if unit == "WEEKLY" else ()
+                apply(RepeatPattern(unit, int(interval.get_value()), weekdays, pattern.week_start).rule())
+
+        dialog.connect("response", response)
+        dialog.present(self)
 
     def time_row(self, reminder):
         value = reminder.strftime("%H:%M") if reminder else "09:00"
@@ -762,15 +974,8 @@ class Window(Adw.ApplicationWindow):
         if not microsoft_step:
             due_row, due = self.date_row("Due date", task["due"])
             fields.add(due_row)
-            repeat_choices = list(REPEAT_CHOICES)
-            preset = repeat_preset(task["recurrence"], task["due"])
-            repeat_index = next((idx for idx, (rule, _) in enumerate(repeat_choices) if rule == preset),
-                                len(repeat_choices))
-            if repeat_index == len(repeat_choices):
-                repeat_choices.append((task["recurrence"], "Custom"))
-            repeat = Adw.ComboRow(title="Repeat", model=Gtk.StringList.new([name for _, name in repeat_choices]),
-                                  selected=repeat_index)
-            fields.add(repeat)
+            repeat_field, repeat = self.repeat_row(task["recurrence"], due)
+            fields.add(repeat_field)
             reminder_time = local_time(task["reminder"]) if task["reminder"] else None
             reminder_row, reminder = self.date_row("Reminder date", reminder_time.date().isoformat() if reminder_time else None)
             fields.add(reminder_row)
@@ -827,10 +1032,8 @@ class Window(Adw.ApplicationWindow):
                             time.grab_focus()
                             return
                 buf = notes.get_buffer()
-                selection = repeat.get_selected()
-                recurrence = task["recurrence"] if selection == repeat_index else repeat_choices[selection][0]
                 changes.update(notes=buf.get_text(*buf.get_bounds(), False), due=due.stamp,
-                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=recurrence)
+                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=repeat.repeat_rule)
             changes = {key: value for key, value in changes.items() if task[key] != value}
             if not self.app.change_task(task["id"], changes):
                 return

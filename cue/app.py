@@ -28,6 +28,7 @@ from .window import CSS, Window, box, icon_button, label, margins, scrolled
 
 
 THEMES = (Adw.ColorScheme.DEFAULT, Adw.ColorScheme.FORCE_LIGHT, Adw.ColorScheme.FORCE_DARK)
+SYNC_INTERVAL = 300
 
 
 def microsoft_client_id():
@@ -62,6 +63,9 @@ class Application(Adw.Application):
         self.sign_in_cancelled = None
         self.sync_source = 0
         self.retry_source = 0
+        self.periodic_sync_at = 0
+        self.scheduled_sync_at = 0
+        self.retry_sync_at = 0
         self.sync_cancelled = None
         self.sync_paused = False
         self.sync_progress = None
@@ -81,6 +85,8 @@ class Application(Adw.Application):
         self.action("new-list", self.new_list)
         self.action("list-color", self.list_color, "s")
         self.action("toggle-list-hidden", self.toggle_list_hidden, "s")
+        self.action("toggle-list-favorite", self.toggle_list_favorite, "s")
+        self.action("search", lambda: self.present().search.grab_focus())
         self.action("sync-status", self.show_sync_status)
         hidden = Gio.SimpleAction.new_stateful("show-hidden-lists", None, GLib.Variant("b", False))
         hidden.connect("change-state", self.show_hidden_lists)
@@ -93,6 +99,7 @@ class Application(Adw.Application):
         self.action("snooze-task", self.snooze_task, "s")
         self.set_accels_for_action("app.quit", ["<Primary>q"])
         self.set_accels_for_action("app.sync", ["<Primary>r"])
+        self.set_accels_for_action("app.search", ["<Primary>f"])
         self.set_accels_for_action("app.preferences", ["<Primary>comma"])
         self.appearance = Adw.StyleManager.get_default()
         self.appearance.connect("notify::dark", self.theme_changed)
@@ -110,7 +117,8 @@ class Application(Adw.Application):
         self.apply_theme()
         self.update_background()
         GLib.timeout_add_seconds(12, self.tick)
-        GLib.timeout_add_seconds(300, self.sync)
+        self.periodic_sync_at = time() + SYNC_INTERVAL
+        GLib.timeout_add_seconds(SYNC_INTERVAL, self.periodic_sync)
         if self.store.accounts():
             self.schedule_sync(1)
 
@@ -130,7 +138,10 @@ class Application(Adw.Application):
 
     def do_activate(self):
         self.initialize()
+        restoring = self.window is None and self.store.setting("last-task-view") is not None
         window = self.present()
+        if restoring:
+            return
         reminders = [] if self.sample_dir else [item for item in self.store.active_reminders()
                                                 if item["list_id"] not in window.hidden_lists]
         if reminders and not window.task_id:
@@ -140,6 +151,8 @@ class Application(Adw.Application):
 
     def do_shutdown(self):
         self.stopping = True
+        if self.window:
+            self.window.save_view()
         if self.sign_in_cancelled:
             self.sign_in_cancelled.set()
         if self.sync_cancelled:
@@ -188,6 +201,7 @@ class Application(Adw.Application):
 
     def closing_window(self, window):
         if window is self.window:
+            window.save_view()
             self.window = None
         if not self.held_for_background and self.sign_in_cancelled:
             self.sign_in_cancelled.set()
@@ -336,10 +350,19 @@ class Application(Adw.Application):
             return
         if self.sync_source:
             GLib.source_remove(self.sync_source)
+        self.scheduled_sync_at = time() + seconds
         self.sync_source = GLib.timeout_add_seconds(seconds, self.scheduled_sync)
+        self.update_sync_status()
+
+    def periodic_sync(self):
+        self.periodic_sync_at = time() + SYNC_INTERVAL
+        self.sync()
+        self.update_sync_status()
+        return GLib.SOURCE_CONTINUE
 
     def scheduled_sync(self):
         self.sync_source = 0
+        self.scheduled_sync_at = 0
         if self.sync_paused:
             return GLib.SOURCE_REMOVE
         if self.busy:
@@ -352,20 +375,33 @@ class Application(Adw.Application):
         if self.retry_source:
             GLib.source_remove(self.retry_source)
             self.retry_source = 0
+        self.retry_sync_at = 0
         if self.sync_paused:
             return
         deadlines = [sync_retry_at(self.store, account) for account in self.store.accounts()]
         if deadline := min((stamp for stamp in deadlines if stamp), default=0):
             delay = min(3600, max(1, ceil(deadline - time())))
+            self.retry_sync_at = time() + delay
             self.retry_source = GLib.timeout_add_seconds(delay, self.retry_sync)
 
     def retry_sync(self):
         self.retry_source = 0
+        self.retry_sync_at = 0
         if self.busy:
             self.schedule_sync(5)
         else:
             self.sync()
         return GLib.SOURCE_REMOVE
+
+    def next_sync_at(self, accounts):
+        if self.sync_paused or not accounts:
+            return None
+        scheduled = (self.periodic_sync_at, self.scheduled_sync_at, self.retry_sync_at)
+        earliest = min((stamp for stamp in scheduled if stamp), default=None)
+        if earliest is None:
+            return None
+        available = min(sync_retry_at(self.store, account) for account in accounts)
+        return max(earliest, available, time())
 
     def sync(self, manual=False):
         self.initialize()
@@ -443,6 +479,8 @@ class Application(Adw.Application):
             self.sync_dialog.present(self.present())
 
     def update_sync_status(self):
+        if self.window:
+            self.window.update_sync_indicator()
         if self.sync_dialog:
             self.sync_dialog.update()
 
@@ -505,6 +543,10 @@ class Application(Adw.Application):
                                   model=Gtk.StringList.new(["Follow System", "Light", "Dark"]))
         general.add(appearance)
         appearance.connect("notify::selected", lambda row, _: self.save_theme(row.get_selected()))
+        indicator = Adw.SwitchRow(title="Show Sync Indicator", subtitle="Show a spinner in the header while syncing.",
+                                  active=self.store.setting("show-sync-indicator", True))
+        general.add(indicator)
+        indicator.connect("notify::active", lambda row, _: self.set_sync_indicator(row.get_active()))
         page.add(general)
         running = Adw.PreferencesGroup(title="Background")
         keep = Adw.SwitchRow(title="Keep Running After Closing the Window",
@@ -526,6 +568,10 @@ class Application(Adw.Application):
     def save_theme(self, theme):
         self.store.set_setting("theme", theme)
         self.apply_theme()
+
+    def set_sync_indicator(self, enabled):
+        self.store.set_setting("show-sync-indicator", enabled)
+        self.update_sync_status()
 
     def set_background(self, value, login):
         self.store.set_setting("background", value)
@@ -654,6 +700,12 @@ class Application(Adw.Application):
         if hidden and (task := window.tasks_by_id.get(window.task_id)) and task["list_id"] == list_id:
             window.close_details()
         window.refresh()
+
+    def toggle_list_favorite(self, list_id):
+        window = self.window
+        if window and (item := window.lists_by_id.get(list_id)):
+            self.store.set_list_favorite(list_id, not item["favorite"])
+            window.refresh()
 
     def accounts(self):
         if self.account_group is not None:

@@ -1,10 +1,11 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from threading import Event
-from time import time
+from time import time, tzset
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
@@ -37,6 +38,16 @@ END:VCALENDAR
 
 def task(raw=ICS):
     return parse_ical(raw, "https://example.test/tasks/server-task.ics", '"1"')
+
+
+@contextmanager
+def local_timezone(zone):
+    try:
+        with patch.dict("os.environ", {"TZ": zone}):
+            tzset()
+            yield
+    finally:
+        tzset()
 
 
 class StoreTest(unittest.TestCase):
@@ -92,6 +103,7 @@ class StoreTest(unittest.TestCase):
         self.assertIn("UID:server-task", payload)
         self.assertFalse(task(payload)["completed"])
 
+    @local_timezone("UTC")
     def test_microsoft_completes_the_task_on_the_server_and_saves_the_next_occurrence(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
         list_id = self.store.upsert_remote_list("ms", "work", "Work")
@@ -177,7 +189,7 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT title,parent_id FROM tasks").fetchall(),
                              [("An existing task", None)])
 
-    def test_list_visibility_survives_upgrade_and_sync(self):
+    def test_list_preferences_survive_upgrade_and_sync(self):
         legacy = Path(self.tmp.name) / "legacy-lists.sqlite3"
         with sqlite3.connect(legacy) as db:
             db.executescript("""CREATE TABLE lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT,
@@ -186,13 +198,15 @@ class StoreTest(unittest.TestCase):
                 INSERT INTO lists (id, name, color) VALUES ('old-list', 'Saved', 3);""")
         upgraded = Store(legacy)
         saved = next(item for item in upgraded.lists() if item["id"] == "old-list")
-        self.assertEqual((saved["name"], saved["color"], saved["hidden"]), ("Saved", 3, 0))
+        self.assertEqual((saved["name"], saved["color"], saved["hidden"], saved["favorite"]), ("Saved", 3, 0, 0))
         upgraded.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
         linked = upgraded.upsert_remote_list("ms", "work", "Work")
         upgraded.set_list_hidden(linked, True)
+        upgraded.set_list_favorite(linked, True)
         reopened = Store(legacy)
         self.assertEqual(reopened.upsert_remote_list("ms", "work", "Renamed"), linked)
         self.assertEqual(reopened.lists("ms")[0]["hidden"], 1)
+        self.assertEqual(reopened.lists("ms")[0]["favorite"], 1)
 
     def test_existing_cached_repeats_are_restored_on_upgrade(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
@@ -208,6 +222,43 @@ class StoreTest(unittest.TestCase):
         upgraded = Store(self.store.path)
         self.assertEqual({row["title"]: row["recurrence"] for row in upgraded.tasks()},
                          {"Take a walk": WEEKDAYS, "Train tickets": "FREQ=MONTHLY"})
+
+    def test_existing_microsoft_custom_repeat_becomes_editable_offline(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        due = "2026-12-07"
+        rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"
+        self.store.reconcile(list_id, [graph_task({"id": "walk", "title": "Take a walk",
+                                                  "dueDateTime": {"dateTime": due + "T00:00:00"},
+                                                  "recurrence": graph_repeat(rule, due)})])
+        with self.store.db() as db:
+            db.execute("UPDATE tasks SET recurrence=? WHERE list_id=?", (GRAPH_CUSTOM, list_id))
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.tasks()[0]["recurrence"], rule)
+
+    def test_existing_microsoft_cache_corrects_due_dates_without_overwriting_pending_edits(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        with local_timezone("Europe/Berlin"):
+            native = {"dueDateTime": {"dateTime": "2026-12-06T23:00:00.0000000", "timeZone": "UTC"}}
+            self.store.reconcile(list_id, [graph_task(dict(native, id=name, title=name))
+                                          for name in ("cached", "edited title", "edited date")])
+            items = {item["title"]: item["id"] for item in self.store.tasks()}
+            with self.store.db() as db:
+                db.execute("DELETE FROM settings WHERE key='microsoft-local-due-dates-v1'")
+                db.execute("UPDATE tasks SET due='2026-12-06' WHERE list_id=?", (list_id,))
+            self.store.edit_task(items["edited title"], {"title": "Local title"})
+            self.store.edit_task(items["edited date"], {"due": "2026-12-10"})
+
+            upgraded = Store(self.store.path)
+            self.assertEqual(upgraded.task(items["cached"])["due"], "2026-12-07")
+            self.assertFalse(upgraded.task(items["cached"])["dirty"])
+            pending = upgraded.task(items["edited title"])
+            self.assertEqual(pending["due"], "2026-12-07")
+            self.assertEqual(graph_fields(pending), {"title": "Local title"})
+            self.assertEqual(upgraded.task(items["edited date"])["due"], "2026-12-10")
+            upgraded.edit_task(items["cached"], {"due": "2026-12-06"})
+            self.assertEqual(Store(self.store.path).task(items["cached"])["due"], "2026-12-06")
 
     def test_local_subtasks_persist_and_delete_as_a_branch(self):
         parent = self.store.add_task("inbox", "Parent")
@@ -469,6 +520,18 @@ class StoreTest(unittest.TestCase):
 
 
 class ProviderTest(unittest.TestCase):
+    def test_microsoft_due_dates_round_trip_at_local_midnight_with_dst(self):
+        cases = (('Europe/Berlin', '2026-12-07', '2026-12-06T23:00:00'),
+                 ('Europe/Berlin', '2026-07-07', '2026-07-06T22:00:00'),
+                 ('America/New_York', '2026-12-07', '2026-12-07T05:00:00'))
+        for zone, day, stamp in cases:
+            with self.subTest(zone=zone, day=day), local_timezone(zone):
+                due = {"dateTime": stamp, "timeZone": "UTC"}
+                remote = graph_task({"id": "fixture", "title": "Due task", "dueDateTime": due})
+                self.assertEqual(remote["due"], day)
+                self.assertEqual(graph_fields(dict(remote, raw=None))["dueDateTime"], due)
+                self.assertEqual(graph_fields(dict(remote, title="Updated")), {"title": "Updated"})
+
     def test_weekday_and_finite_repeat_rules_follow_the_calendar(self):
         friday = date(2026, 12, 4)
         self.assertEqual(next_occurrence(WEEKDAYS, friday.isoformat(), today=friday), ("2026-12-07", WEEKDAYS))
@@ -476,6 +539,7 @@ class ProviderTest(unittest.TestCase):
                          ("2026-12-05", "FREQ=DAILY;COUNT=1"))
         self.assertEqual(next_occurrence("FREQ=DAILY;COUNT=1", friday.isoformat(), today=friday), (None, None))
 
+    @local_timezone("UTC")
     def test_microsoft_repeat_writes_a_native_pattern_and_preserves_a_custom_rule(self):
         due = "2026-12-07"
         original = {"id": "walk", "title": "Take a walk", "dueDateTime": {"dateTime": due + "T00:00:00"}}
@@ -483,11 +547,26 @@ class ProviderTest(unittest.TestCase):
         weekly = graph_fields(dict(task, recurrence="FREQ=WEEKLY"))["recurrence"]
         self.assertEqual(weekly["pattern"]["daysOfWeek"], ["monday"])
         self.assertEqual(weekly["range"], {"type": "noEnd", "startDate": due})
-        custom = {"pattern": {"type": "daily", "interval": 3}, "range": {"type": "noEnd", "startDate": due}}
+        custom = {"pattern": {"type": "relativeMonthly", "interval": 1, "daysOfWeek": ["monday"], "index": "second"},
+                  "range": {"type": "noEnd", "startDate": due}}
         task = graph_task(dict(original, recurrence=custom))
         self.assertEqual(task["recurrence"], GRAPH_CUSTOM)
         self.assertEqual(graph_fields(dict(task, title="Walk the dog")), {"title": "Walk the dog"})
         self.assertEqual(graph_fields(dict(task, recurrence=None)), {"recurrence": None})
+
+    def test_custom_weekly_repeat_round_trips_through_microsoft_and_advances_on_selected_days(self):
+        due = "2026-12-07"
+        custom = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"
+        native = graph_repeat(custom, due)
+        self.assertEqual(native["pattern"], {"type": "weekly", "interval": 2,
+                                             "daysOfWeek": ["monday", "wednesday"], "firstDayOfWeek": "monday"})
+        downloaded = graph_task({"id": "walk", "title": "Take a walk", "dueDateTime": {"dateTime": due + "T00:00:00"},
+                                 "recurrence": native})
+        self.assertEqual(downloaded["recurrence"], custom)
+        monday = date.fromisoformat(due)
+        wednesday = date(2026, 12, 9)
+        self.assertEqual(next_occurrence(custom, due, today=monday), ("2026-12-09", custom))
+        self.assertEqual(next_occurrence(custom, wednesday.isoformat(), today=wednesday), ("2026-12-21", custom))
 
     def test_microsoft_online_account_uses_only_the_selected_gnome_token(self):
         def fixture(identifier, provider):
