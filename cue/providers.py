@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from time import monotonic
@@ -13,6 +13,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat, graph_repeat_rule
 
 
 DAV = "{DAV:}"
@@ -25,6 +27,15 @@ LIMIT = 16 * 1024 * 1024
 
 class SyncError(Exception):
     pass
+
+
+class SyncStopped(Exception):
+    pass
+
+
+def check_sync_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise SyncStopped
 
 
 class ResponseError(SyncError):
@@ -214,26 +225,51 @@ def alarm_time(alarms, props):
     return None
 
 
+def calendar_date(attrs, value):
+    if not re.match(r"^\d{8}", value):
+        return None
+    if stamp := calendar_time(value, attrs):
+        return datetime.fromisoformat(stamp).astimezone().date()
+    try:
+        return datetime.strptime(value[:8], "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def caldav_repeat_start(raw, due):
+    if not raw:
+        return None
+    lines = calendar_lines(raw)
+    props, _ = task_properties(lines)
+    if task_slice(lines)[2] > 1 or set(props).intersection(("EXDATE", "RDATE", "RECURRENCE-ID", "EXRULE", "DURATION")):
+        raise RepeatError("Open this task in its source app to change or complete the repeat series.")
+    old_start = calendar_date(*props.get("DTSTART", ("", "")))
+    old_due = calendar_date(*props.get("DUE", ("", "")))
+    if old_start and old_due and due:
+        return date.fromisoformat(due) + (old_start - old_due)
+    return None
+
+
+def shifted_calendar_property(key, prop, days, default):
+    attrs, value = prop
+    if re.match(r"^\d{8}", value):
+        stamp = datetime.strptime(value[:8], "%Y%m%d").date() + timedelta(days=days)
+        return f"{key}{';' + attrs if attrs else ''}:{stamp:%Y%m%d}{value[8:]}"
+    return f"{key};VALUE=DATE:{default.replace('-', '')}"
+
+
 def parse_ical(raw, href, version):
     lines = calendar_lines(raw)
     props, alarms = task_properties(lines)
     value = lambda key: props.get(key, ("", ""))[1]
-    due = value("DUE")
-    if re.match(r"^\d{8}", due):
-        due_attrs = props["DUE"][0]
-        date_time = calendar_time(due, due_attrs)
-        if date_time:
-            due = datetime.fromisoformat(date_time).astimezone().date().isoformat()
-        else:
-            try:
-                due = datetime.strptime(due[:8], "%Y%m%d").date().isoformat()
-            except ValueError:
-                due = None
-    else:
-        due = None
+    recurrence = value("RRULE") or None
+    due = calendar_date(*props.get("DUE", ("", "")))
+    if not due and recurrence:
+        due = calendar_date(*props.get("DTSTART", ("", "")))
     priority = value("PRIORITY")
     return dict(remote_id=href, remote_version=version, raw=raw, title=clean_text(value("SUMMARY")) or "Untitled task",
-                notes=clean_text(value("DESCRIPTION")), due=due, reminder=alarm_time(alarms, props),
+                notes=clean_text(value("DESCRIPTION")), due=due.isoformat() if due else None,
+                reminder=alarm_time(alarms, props), recurrence=recurrence,
                 priority=int(priority) if priority.isdigit() and int(priority) in range(10) else 0,
                 completed=int(value("STATUS").upper() == "COMPLETED" or bool(value("COMPLETED"))),
                 completed_at=calendar_time(value("COMPLETED")), relation_uid=clean_text(value("UID")) or None,
@@ -257,7 +293,26 @@ def render_ical(task):
         replacements["SUMMARY"] = "SUMMARY:" + quote_text(task["title"])
     if task["notes"] != baseline.get("notes"):
         replacements["DESCRIPTION"] = "DESCRIPTION:" + quote_text(task["notes"])
-    if task["due"] != baseline.get("due"):
+    recurrence = task.get("recurrence")
+    due_changed = task["due"] != baseline.get("due")
+    repeat_changed = recurrence != baseline.get("recurrence")
+    replace_alarm = task["reminder"] != baseline.get("reminder")
+    if repeat_changed:
+        replacements["RRULE"] = "RRULE:" + recurrence if recurrence else None
+    if recurrence and task["due"] and (due_changed or repeat_changed):
+        props, alarms = task_properties(lines)
+        old_due = baseline.get("due")
+        days = (date.fromisoformat(task["due"]) - date.fromisoformat(old_due)).days if old_due else 0
+        due_property = props.get("DUE", ("", ""))
+        start_property = props.get("DTSTART", due_property)
+        replacements["DUE"] = shifted_calendar_property("DUE", due_property if due_property[1] else start_property,
+                                                         days, task["due"])
+        replacements["DTSTART"] = shifted_calendar_property("DTSTART", start_property, days, task["due"])
+        for key in ("DUE", "DTSTART"):
+            props[key] = split_property(replacements[key])[1:]
+        if alarms and task["reminder"] and alarm_time(alarms, props) == task["reminder"]:
+            replace_alarm = False
+    elif due_changed:
         replacements["DUE"] = "DUE;VALUE=DATE:" + task["due"].replace("-", "") if task["due"] else None
     if task["priority"] != baseline.get("priority"):
         replacements["PRIORITY"] = f"PRIORITY:{task['priority']}"
@@ -265,7 +320,6 @@ def render_ical(task):
         replacements["STATUS"] = "STATUS:COMPLETED" if task["completed"] else "STATUS:NEEDS-ACTION"
         replacements["COMPLETED"] = "COMPLETED:" + utc_stamp(task["completed_at"]) if task["completed"] else None
         replacements["PERCENT-COMPLETE"] = "PERCENT-COMPLETE:100" if task["completed"] else "PERCENT-COMPLETE:0"
-    replace_alarm = task["reminder"] != baseline.get("reminder")
     kept = []
     in_alarm = False
     for line in lines[start + 1:end]:
@@ -287,6 +341,7 @@ class CalDAV:
     def __init__(self, endpoint, username, password):
         self.endpoint = endpoint
         self.origin = origin(endpoint)
+        self.cancelled = None
         credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
         self.headers = {"Authorization": f"Basic {credentials}"}
 
@@ -296,8 +351,10 @@ class CalDAV:
             raise SyncError("The CalDAV server redirected to a different origin. Enter its final URL.")
         return url
 
-    def fetch(self, method, url, body=None, headers=None):
+    def fetch(self, method, url, body=None, headers=None, *, cancellable=True):
         for _attempt in range(4):
+            if cancellable:
+                check_sync_cancelled(self.cancelled)
             try:
                 return request(method, self.url(url), self.headers | (headers or {}), body)
             except ResponseError as error:
@@ -409,13 +466,14 @@ class CalDAV:
         except ResponseError as error:
             if error.status != 412 or task["remote_id"]:
                 raise
-            existing, headers = self.fetch("GET", href)
+            existing, headers = self.fetch("GET", href, cancellable=False)
             uploaded = parse_ical(existing.decode(), href, headers.get("ETag"))
             props, _ = task_properties(calendar_lines(uploaded["raw"]))
             if props.get("UID", ("", ""))[1] == task["id"] + "@cue":
                 return uploaded
             raise
-        existing, headers = self.fetch("GET", href)
+        # Confirm a successful PUT even when a stop was requested during the write.
+        existing, headers = self.fetch("GET", href, cancellable=False)
         return parse_ical(existing.decode(), href, headers.get("ETag"))
 
 
@@ -460,6 +518,7 @@ def graph_task(data):
     due = (data.get("dueDateTime") or {}).get("dateTime", "")[:10] or None
     return dict(remote_id=data["id"], remote_version=data.get("lastModifiedDateTime"), raw=json.dumps(data),
                 title=data.get("title") or "Untitled task", notes=notes, due=due,
+                recurrence=graph_repeat_rule(data.get("recurrence"), due),
                 reminder=graph_datetime(data.get("reminderDateTime")) if data.get("isReminderOn") else None,
                 priority={"high": 1, "low": 9}.get(data.get("importance"), 0),
                 completed=int(data.get("status") == "completed"), completed_at=graph_datetime(data.get("completedDateTime")),
@@ -474,7 +533,7 @@ def graph_checklist(parent_uid, item):
     version = json.dumps([title, checked, checked_time])
     return dict(remote_id=key, remote_version=version, raw=json.dumps(item),
                 relation_uid=key, parent_uid=parent_uid, title=title, notes="", due=None,
-                reminder=None, priority=0, completed=int(checked),
+                reminder=None, recurrence=None, priority=0, completed=int(checked),
                 completed_at=graph_datetime({"dateTime": checked_time}))
 
 
@@ -487,6 +546,9 @@ def graph_fields(task):
         result["body"] = {"contentType": "text", "content": task["notes"]}
     if task["due"] != base.get("due"):
         result["dueDateTime"] = {"dateTime": task["due"] + "T00:00:00", "timeZone": "UTC"} if task["due"] else None
+    repeat = task.get("recurrence")
+    if repeat != base.get("recurrence") or (repeat and repeat != GRAPH_CUSTOM and task["due"] != base.get("due")):
+        result["recurrence"] = graph_repeat(repeat, task["due"])
     if task["reminder"] != base.get("reminder"):
         result["isReminderOn"] = bool(task["reminder"])
         result["reminderDateTime"] = {"dateTime": task["reminder"][:19],
@@ -554,8 +616,10 @@ class Microsoft:
             access_token = tokens["access_token"]
         self.headers = {"Authorization": "Bearer " + access_token}
         self.expand_checklist = True
+        self.cancelled = None
 
     def api(self, method, path, values=None):
+        check_sync_cancelled(self.cancelled)
         url = urljoin(GRAPH, path)
         if origin(url) != origin(GRAPH) or not urlsplit(url).path.startswith("/v1.0/"):
             raise SyncError("Microsoft returned an invalid pagination link.")
@@ -566,6 +630,7 @@ class Microsoft:
     def pages(self, path):
         seen = set()
         while path:
+            check_sync_cancelled(self.cancelled)
             if path in seen:
                 raise SyncError("Microsoft returned a repeated pagination link.")
             seen.add(path)
@@ -580,7 +645,7 @@ class Microsoft:
         created = self.api("POST", "me/todo/lists", {"displayName": name})
         return created["id"], created["displayName"]
 
-    def tasks(self, list_id, *, cached_checklists=None, publish=None):
+    def tasks(self, list_id, *, cached_checklists=None, publish=None, checklist_progress=None):
         base = f"me/todo/lists/{quote(list_id, safe='')}/tasks"
         tasks = []
         try:
@@ -594,7 +659,7 @@ class Microsoft:
                     tasks.clear()
             if not self.expand_checklist:
                 tasks.extend(self.pages(base))
-        except SyncError:
+        except (SyncError, SyncStopped):
             if publish and tasks:
                 publish([graph_task(item) for item in tasks], {})
             raise
@@ -621,7 +686,11 @@ class Microsoft:
         downloaded = []
         versions = {}
         try:
-            for parent, checked, next_page in remaining:
+            total = len(remaining)
+            for position, (parent, checked, next_page) in enumerate(remaining):
+                check_sync_cancelled(self.cancelled)
+                if checklist_progress and position % 25 == 0:
+                    checklist_progress(position, total)
                 parent_id = parent["remote_id"]
                 version = parent["remote_version"]
                 cached = cached_checklists.get(parent_id) if cached_checklists else None
@@ -641,6 +710,8 @@ class Microsoft:
         finally:
             if publish and versions:
                 publish(downloaded, versions)
+        if checklist_progress:
+            checklist_progress(total, total)
         return result
 
     def write(self, list_id, task, remote):

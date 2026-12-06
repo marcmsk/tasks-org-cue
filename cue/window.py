@@ -5,6 +5,8 @@ from datetime import date, datetime, timezone
 
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
+from .recurrence import REPEAT_CHOICES, repeat_preset
+
 
 def box(vertical=False, spacing=0, **kwargs):
     return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
@@ -567,6 +569,8 @@ class Window(Adw.ApplicationWindow):
         line.append(words)
         if task["sync_error"]:
             line.append(Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text=task["sync_error"]))
+        if task["recurrence"]:
+            line.append(Gtk.Image(icon_name="media-playlist-repeat-symbolic", tooltip_text="Recurring task"))
         if priority := task["priority"]:
             tone = "high" if priority < 5 else "low" if priority > 5 else "medium"
             line.append(label(tone.title(), "caption", "cue-priority", f"cue-priority-{tone}",
@@ -758,6 +762,15 @@ class Window(Adw.ApplicationWindow):
         if not microsoft_step:
             due_row, due = self.date_row("Due date", task["due"])
             fields.add(due_row)
+            repeat_choices = list(REPEAT_CHOICES)
+            preset = repeat_preset(task["recurrence"], task["due"])
+            repeat_index = next((idx for idx, (rule, _) in enumerate(repeat_choices) if rule == preset),
+                                len(repeat_choices))
+            if repeat_index == len(repeat_choices):
+                repeat_choices.append((task["recurrence"], "Custom"))
+            repeat = Adw.ComboRow(title="Repeat", model=Gtk.StringList.new([name for _, name in repeat_choices]),
+                                  selected=repeat_index)
+            fields.add(repeat)
             reminder_time = local_time(task["reminder"]) if task["reminder"] else None
             reminder_row, reminder = self.date_row("Reminder date", reminder_time.date().isoformat() if reminder_time else None)
             fields.add(reminder_row)
@@ -814,10 +827,13 @@ class Window(Adw.ApplicationWindow):
                             time.grab_focus()
                             return
                 buf = notes.get_buffer()
+                selection = repeat.get_selected()
+                recurrence = task["recurrence"] if selection == repeat_index else repeat_choices[selection][0]
                 changes.update(notes=buf.get_text(*buf.get_bounds(), False), due=due.stamp,
-                               reminder=stamp, priority=choices[priority.get_selected()])
+                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=recurrence)
             changes = {key: value for key, value in changes.items() if task[key] != value}
-            self.app.change_task(task["id"], changes)
+            if not self.app.change_task(task["id"], changes):
+                return
             refreshed = self.store.task(task["id"])
             if refreshed:
                 self.build_editor(refreshed)

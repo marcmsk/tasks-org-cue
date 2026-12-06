@@ -18,10 +18,12 @@ gi.require_foreign("cairo")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import APP_ID, VERSION, online_accounts
-from .providers import CalDAV, Microsoft, SyncError, microsoft_sign_in
+from .providers import CalDAV, Microsoft, SyncError, SyncStopped, microsoft_sign_in
+from .recurrence import RepeatError
 from .store import LIST_COLORS, Store, new_id
 from .sync import check_microsoft_access, clear_secret, make_provider, save_secret
 from .sync import sync_account, sync_accounts, sync_retry_at, verify_migration
+from .sync_status import SyncStatusDialog
 from .window import CSS, Window, box, icon_button, label, margins, scrolled
 
 
@@ -60,6 +62,10 @@ class Application(Adw.Application):
         self.sign_in_cancelled = None
         self.sync_source = 0
         self.retry_source = 0
+        self.sync_cancelled = None
+        self.sync_paused = False
+        self.sync_progress = None
+        self.sync_dialog = None
         self.sync_messages = {}
         self.account_group = None
         self.account_rows = {}
@@ -75,6 +81,7 @@ class Application(Adw.Application):
         self.action("new-list", self.new_list)
         self.action("list-color", self.list_color, "s")
         self.action("toggle-list-hidden", self.toggle_list_hidden, "s")
+        self.action("sync-status", self.show_sync_status)
         hidden = Gio.SimpleAction.new_stateful("show-hidden-lists", None, GLib.Variant("b", False))
         hidden.connect("change-state", self.show_hidden_lists)
         self.add_action(hidden)
@@ -135,6 +142,8 @@ class Application(Adw.Application):
         self.stopping = True
         if self.sign_in_cancelled:
             self.sign_in_cancelled.set()
+        if self.sync_cancelled:
+            self.sync_cancelled.set()
         self.executor.shutdown(wait=False, cancel_futures=True)
         Adw.Application.do_shutdown(self)
 
@@ -152,7 +161,8 @@ class Application(Adw.Application):
 
     def main_menu(self):
         menu = Gio.Menu()
-        for entries in [(("New List…", "new-list"), ("Accounts…", "accounts"), ("Sync Now", "sync")),
+        for entries in [(("New List…", "new-list"), ("Accounts…", "accounts"),
+                         ("Sync Status…", "sync-status"), ("Sync Now", "sync")),
                         (("Show Hidden Lists", "show-hidden-lists"),),
                         (("Preferences", "preferences"), ("About Cue", "about"), ("Quit Cue", "quit"))]:
             section = Gio.Menu()
@@ -242,11 +252,18 @@ class Application(Adw.Application):
 
     def change_task(self, task_id, changes):
         if not changes:
-            return
-        self.store.edit_task(task_id, changes)
+            return True
+        try:
+            self.store.edit_task(task_id, changes)
+        except RepeatError as error:
+            self.notify(str(error))
+            if self.window:
+                self.window.refresh()
+            return False
         if "reminder" in changes or "completed" in changes:
             self.withdraw_notification(task_id)
         self.task_changed()
+        return True
 
     def complete_task(self, task_id):
         self.initialize()
@@ -283,6 +300,7 @@ class Application(Adw.Application):
             return False
         self.busy = True
         self.hold()
+        self.update_sync_status()
 
         def done(future):
             GLib.idle_add(self.finish_job, future, finished)
@@ -303,6 +321,7 @@ class Application(Adw.Application):
             if not self.stopping:
                 finished(result, error)
                 self.schedule_sync_retry()
+                self.update_sync_status()
                 self.tick()
                 if self.window:
                     self.window.refresh()
@@ -313,12 +332,16 @@ class Application(Adw.Application):
         return GLib.SOURCE_REMOVE
 
     def schedule_sync(self, seconds):
+        if self.sync_paused:
+            return
         if self.sync_source:
             GLib.source_remove(self.sync_source)
         self.sync_source = GLib.timeout_add_seconds(seconds, self.scheduled_sync)
 
     def scheduled_sync(self):
         self.sync_source = 0
+        if self.sync_paused:
+            return GLib.SOURCE_REMOVE
         if self.busy:
             self.schedule_sync(10)
         else:
@@ -329,6 +352,8 @@ class Application(Adw.Application):
         if self.retry_source:
             GLib.source_remove(self.retry_source)
             self.retry_source = 0
+        if self.sync_paused:
+            return
         deadlines = [sync_retry_at(self.store, account) for account in self.store.accounts()]
         if deadline := min((stamp for stamp in deadlines if stamp), default=0):
             delay = min(3600, max(1, ceil(deadline - time())))
@@ -344,37 +369,97 @@ class Application(Adw.Application):
 
     def sync(self, manual=False):
         self.initialize()
-        if not self.store.accounts():
+        accounts = self.store.accounts()
+        if not accounts:
             if manual:
                 self.notify("Add an account to sync tasks")
             return GLib.SOURCE_CONTINUE
-        if self.busy and not manual:
+        if self.busy:
+            if manual:
+                self.notify("Cue is already working on an account")
             return GLib.SOURCE_CONTINUE
-        if manual and not self.busy:
+        if self.sync_paused and not manual:
+            return GLib.SOURCE_CONTINUE
+        if manual:
+            self.sync_paused = False
+        if manual and not self.sync_dialog:
             self.notify("Syncing accounts…")
 
-        def done(_result, error):
-            if manual:
-                accounts = self.store.accounts()
-                issues = sum(account["message"] != "Up to date" for account in accounts)
-                waiting = next((account["message"] for account in accounts if sync_retry_at(self.store, account)), None)
-                self.notify(error or waiting or ("Sync finished with issues. See Accounts." if issues else "Accounts are up to date"))
-
-        self.run_job(lambda: sync_accounts(self.store, progress=self.post_sync_progress), done)
+        self.run_sync(lambda cancel: sync_accounts(self.store, progress=self.post_sync_progress, cancelled=cancel),
+                      {account["id"] for account in accounts}, manual=manual)
         return GLib.SOURCE_CONTINUE
 
-    def post_sync_progress(self, account_id, message, refresh):
-        GLib.idle_add(self.show_sync_progress, account_id, message, refresh)
+    def run_sync(self, worker, account_ids, *, manual=False, finished=None):
+        cancel = threading.Event()
+        self.sync_cancelled = cancel
+        self.store.set_setting("last_sync", {"state": "running", "at": time()})
 
-    def show_sync_progress(self, account_id, message, refresh):
-        if self.stopping:
-            return GLib.SOURCE_REMOVE
-        if message is None:
-            self.sync_messages.pop(account_id, None)
+        def work():
+            try:
+                return worker(cancel)
+            except SyncStopped:
+                return None
+
+        def done(result, error):
+            self.sync_cancelled = None
+            self.sync_progress = None
+            self.sync_messages.clear()
+            accounts = [account for account in self.store.accounts() if account["id"] in account_ids]
+            waiting = [account["message"] for account in accounts if sync_retry_at(self.store, account)]
+            issues = [account["message"] for account in accounts if account["message"] != "Up to date"]
+            if cancel.is_set():
+                state, message = "stopped", "Sync stopped. Choose Sync Now to resume."
+            elif error or len(issues) > len(waiting):
+                state, message = "failed", error or "Some accounts couldn’t finish syncing."
+            elif waiting:
+                state, message = "waiting", waiting[0]
+            else:
+                state, message = "complete", "Accounts are up to date."
+            self.store.set_setting("last_sync", {"state": state, "message": message, "at": time()})
+            self.update_account_statuses()
+            if (manual or cancel.is_set()) and not self.sync_dialog:
+                self.notify(message)
+            if finished and not cancel.is_set():
+                finished(result, error)
+
+        self.run_job(work, done)
+
+    def stop_sync(self):
+        if not (self.sync_cancelled or self.retry_source):
+            return
+        self.sync_paused = True
+        if self.sync_cancelled:
+            self.sync_cancelled.set()
         else:
-            self.sync_messages[account_id] = message
+            self.store.set_setting("last_sync", {"state": "stopped", "at": time(),
+                                                  "message": "Sync stopped. Choose Sync Now to resume."})
+        self.schedule_sync_retry()
+        self.update_sync_status()
+
+    def show_sync_status(self):
+        if self.sync_dialog is None:
+            self.sync_dialog = SyncStatusDialog(self)
+            self.sync_dialog.connect("closed", lambda *_: setattr(self, "sync_dialog", None))
+            self.sync_dialog.present(self.present())
+
+    def update_sync_status(self):
+        if self.sync_dialog:
+            self.sync_dialog.update()
+
+    def post_sync_progress(self, progress):
+        GLib.idle_add(self.show_sync_progress, progress)
+
+    def show_sync_progress(self, progress):
+        if self.stopping or not self.sync_cancelled:
+            return GLib.SOURCE_REMOVE
+        self.sync_progress = progress
+        if progress.message is None:
+            self.sync_messages.pop(progress.account_id, None)
+        else:
+            self.sync_messages[progress.account_id] = progress.message
         self.update_account_statuses()
-        if refresh and self.window:
+        self.update_sync_status()
+        if progress.refresh and self.window:
             self.window.refresh()
         return GLib.SOURCE_REMOVE
 
@@ -922,9 +1007,9 @@ class Application(Adw.Application):
         if remote_lists is not None:
             self.notify("Signed in. Loading your Microsoft To Do lists…")
 
-        def load():
+        def load(cancel):
             return sync_account(self.store, account, provider=provider, remote_lists=remote_lists,
-                                progress=self.post_sync_progress)
+                                progress=self.post_sync_progress, cancelled=cancel)
 
         def loaded(data, error):
             if error:
@@ -938,7 +1023,7 @@ class Application(Adw.Application):
             self.notify("Microsoft To Do lists are ready" if message == "Up to date" and list_ids else
                         "No Microsoft To Do lists were returned" if message == "Up to date" else message)
 
-        self.run_job(load, loaded)
+        self.run_sync(load, {account["id"]}, finished=loaded)
 
     def add_dav_account(self, kind, dialogs, existing=None):
         tasks_cloud = kind == "tasksorg"

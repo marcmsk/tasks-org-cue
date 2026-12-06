@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
@@ -11,12 +12,21 @@ from gi.repository import Secret
 
 from . import APP_ID
 from . import online_accounts
-from .providers import CalDAV, Microsoft, ResponseError, SyncError
+from .providers import CalDAV, Microsoft, ResponseError, SyncError, SyncStopped, check_sync_cancelled
 
 
 SCHEMA = Secret.Schema.new(APP_ID + ".Account", Secret.SchemaFlags.NONE,
                            {"account": Secret.SchemaAttributeType.STRING})
 CHECKLIST_CACHE_SECONDS = 30 * 60
+
+
+@dataclass(frozen=True)
+class SyncProgress:
+    account_id: str
+    message: str | None
+    lists_done: int = 0
+    lists_total: int = 0
+    refresh: bool = False
 
 
 def retry_key(account):
@@ -95,7 +105,9 @@ def make_provider(account):
     return CalDAV(account["endpoint"], account["username"], credential)
 
 
-def sync_list(store, list_id, remote_list, provider, *, preview=None, started=None):
+def sync_list(store, list_id, remote_list, provider, *, preview=None, started=None,
+              cancelled=None, checklist_progress=None):
+    check_sync_cancelled(cancelled)
     if isinstance(provider, Microsoft):
         before = store.pending(list_id)
         since = time() - CHECKLIST_CACHE_SECONDS
@@ -110,7 +122,8 @@ def sync_list(store, list_id, remote_list, provider, *, preview=None, started=No
                 preview()
                 preview = None
 
-        existing = provider.tasks(remote_list, cached_checklists=cached, publish=publish)
+        existing = provider.tasks(remote_list, cached_checklists=cached, publish=publish,
+                                  checklist_progress=checklist_progress)
         revisions = {task["id"]: task["revision"] for task in before}
         pending = [task for task in store.pending(list_id) if revisions.get(task["id"]) == task["revision"]]
     else:
@@ -118,50 +131,57 @@ def sync_list(store, list_id, remote_list, provider, *, preview=None, started=No
         pending = store.pending(list_id)
     index = {item["remote_id"]: item for item in existing}
     problems = []
-    for task in pending:
-        if task["sync_error"] and task["sync_error"].startswith("Check Microsoft To Do"):
-            problems.append(task["sync_error"])
-            continue
-        try:
-            if task["deleted"] and store.waiting_children(task["id"]):
-                raise SyncError("A subtask must finish syncing before its parent can be deleted.")
-            if task["parent_id"] and not task["deleted"]:
-                parent = store.sync_parent(task["parent_id"])
-                server_parent = index.get(parent["remote_id"]) if parent and not parent["deleted"] else None
-                if not server_parent or not server_parent.get("relation_uid"):
-                    raise SyncError("The parent task must sync before its subtasks.")
-                task["parent_uid"] = server_parent["relation_uid"]
-            result = provider.write(remote_list, task, index.get(task["remote_id"]))
-        except SyncError as error:
-            if getattr(error, "status", None) == 429:
-                raise
-            message = str(error)
-            if (isinstance(provider, Microsoft) and not task["remote_id"]
-                    and not task["deleted"] and getattr(error, "status", 500) >= 500
-                    and (not task["parent_id"] or task["parent_uid"])):
-                message = "Check Microsoft To Do before retrying. The server may have received this new task."
-            store.sync_error(task["id"], message)
-            problems.append(message)
-            continue
-        store.note_upload(task, result)
-        if result is None:
-            index.pop(task["remote_id"], None)
-        else:
-            index[result["remote_id"]] = result
-    store.reconcile(list_id, index.values())
+    try:
+        for task in pending:
+            check_sync_cancelled(cancelled)
+            if task["sync_error"] and task["sync_error"].startswith("Check Microsoft To Do"):
+                problems.append(task["sync_error"])
+                continue
+            try:
+                if task["deleted"] and store.waiting_children(task["id"]):
+                    raise SyncError("A subtask must finish syncing before its parent can be deleted.")
+                if task["parent_id"] and not task["deleted"]:
+                    parent = store.sync_parent(task["parent_id"])
+                    server_parent = index.get(parent["remote_id"]) if parent and not parent["deleted"] else None
+                    if not server_parent or not server_parent.get("relation_uid"):
+                        raise SyncError("The parent task must sync before its subtasks.")
+                    task["parent_uid"] = server_parent["relation_uid"]
+                result = provider.write(remote_list, task, index.get(task["remote_id"]))
+            except SyncError as error:
+                if getattr(error, "status", None) == 429:
+                    raise
+                message = str(error)
+                if (isinstance(provider, Microsoft) and not task["remote_id"]
+                        and not task["deleted"] and getattr(error, "status", 500) >= 500
+                        and (not task["parent_id"] or task["parent_uid"])):
+                    message = "Check Microsoft To Do before retrying. The server may have received this new task."
+                store.sync_error(task["id"], message)
+                problems.append(message)
+                continue
+            store.note_upload(task, result)
+            if result is None:
+                index.pop(task["remote_id"], None)
+            else:
+                index[result["remote_id"]] = result
+    finally:
+        store.reconcile(list_id, index.values())
+    check_sync_cancelled(cancelled)
     return problems
 
 
-def sync_account(store, account, *, provider=None, remote_lists=None, progress=None):
+def sync_account(store, account, *, provider=None, remote_lists=None, progress=None, cancelled=None):
     account_id = account["id"]
     discovered = []
     problems = []
     throttled = None
+    stopped = False
+    lists_done = 0
 
     def report(message, refresh=False):
         if progress:
-            progress(account_id, message, refresh)
+            progress(SyncProgress(account_id, message, lists_done, len(discovered), refresh))
 
+    check_sync_cancelled(cancelled)
     retry = store.setting(retry_key(account), {})
     deadline = retry.get("until", 0)
     started = retry.get("started", time())
@@ -175,10 +195,15 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         report("Finding task lists…")
         if provider is None:
             provider = make_provider(account)
+        check_sync_cancelled(cancelled)
+        if isinstance(provider, (CalDAV, Microsoft)):
+            provider.cancelled = cancelled
         if remote_lists is None:
             remote_lists = provider.lists()
         discovered = [(store.upsert_remote_list(account_id, remote_id, name), remote_id, name)
                       for remote_id, name in remote_lists]
+    except SyncStopped:
+        stopped = True
     except SyncError as error:
         if getattr(error, "status", None) == 429:
             throttled = error
@@ -193,8 +218,12 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
     for position, (list_id, remote_id, name) in enumerate(discovered, start=1):
         report(f"Syncing {position} of {len(discovered)} · {name}", refresh=True)
         try:
-            problems.extend(sync_list(store, list_id, remote_id, provider, started=started, preview=lambda: report(
-                f"Syncing subtasks for {name}…", refresh=True)))
+            problems.extend(sync_list(store, list_id, remote_id, provider, started=started, cancelled=cancelled,
+                preview=lambda: report(f"Syncing subtasks for {name}…", refresh=True),
+                checklist_progress=lambda done, total: report(f"{name} · {done} of {total} checklists checked")))
+        except SyncStopped:
+            stopped = True
+            break
         except SyncError as error:
             if getattr(error, "status", None) == 429:
                 throttled = error
@@ -205,8 +234,11 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         except Exception:
             logging.exception("Could not sync a task list")
             problems.append("Sync was interrupted. Existing tasks were kept.")
+        lists_done += 1
     if throttled:
         message = defer_sync(store, account, throttled, started=started)
+    elif stopped:
+        message = "Sync stopped"
     else:
         if deadline:
             store.set_setting(retry_key(account), {})
@@ -215,12 +247,14 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         store.account_message(account_id, message)
     finally:
         report(None, refresh=True)
+    if stopped:
+        raise SyncStopped
     return [list_id for list_id, _, _ in discovered], message
 
 
-def sync_accounts(store, *, progress=None):
+def sync_accounts(store, *, progress=None, cancelled=None):
     for account in store.accounts():
-        sync_account(store, account, progress=progress)
+        sync_account(store, account, progress=progress, cancelled=cancelled)
 
 
 def verify_migration(store, target_list_id, source_id):

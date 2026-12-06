@@ -20,7 +20,7 @@ through PyGObject, SQLite for offline storage, and the desktop keyring for crede
 ## Run on GNOME
 
 On Fedora, the runtime packages are `gtk4`, `libadwaita`, `python3-gobject`,
-`python3-cairo` and `libsecret`. Cue uses GTK 4.16 or newer and libadwaita 1.5 or
+`python3-cairo`, `python3-dateutil` and `libsecret`. Cue uses GTK 4.16 or newer and libadwaita 1.5 or
 newer.
 
 ```sh
@@ -50,6 +50,11 @@ subtask. You can check it off under its parent or open it to edit it.
 Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
 as single-level checklist items with a title and completion state.
 
+Use **Repeat** below the due date to set daily, weekday, weekly, monthly, or
+yearly repeats. The repeat icon marks the series in task lists. Local and
+CalDAV tasks advance to the next date when completed. Microsoft To Do advances
+its series when the completion syncs.
+
 Pin Cue in Dash to Dock and enable notification counters under **Show Icons
 Emblems** to see a badge for uncleared GNOME notifications.
 
@@ -68,7 +73,11 @@ Emblems** to see a badge for uncleared GNOME notifications.
   Work or school accounts can be subject to their organization's consent policy.
   GNOME manages the credentials for this connection.
 
-Accounts shows which list is syncing. Use an account's **Remove from Cue**
+**Menu → Sync Status…** shows live list progress, the last result, and any
+scheduled retry. **Stop Sync** lets the current request finish and pauses
+automatic sync until you choose **Sync Now** or restart Cue.
+
+Use an account's **Remove from Cue**
 button to disconnect it locally. Choose **Keep Local Copy** to keep its
 downloaded tasks and unsynced changes under **On This Device**.
 If Microsoft rate-limits a sync, Accounts shows the retry time. Cue keeps
