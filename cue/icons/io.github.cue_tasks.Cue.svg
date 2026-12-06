@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- Tasks.org graphics/icon.svg, adapted to a rounded desktop launcher tile.
+       SPDX-License-Identifier: GPL-3.0-only -->
+  <g transform="translate(24 24) scale(.89) translate(-24 -24)">
+    <rect x="2" y="2" width="44" height="44" rx="9" fill="#2196f3"/>
+    <path d="M17 34.34 8.66 26 5.83 28.83 17 40 41 16 38.17 13.17Z"
+          fill="#fff" transform="translate(2 1) scale(.91)"/>
+  </g>
+</svg>

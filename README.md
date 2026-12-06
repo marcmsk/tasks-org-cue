@@ -1,0 +1,98 @@
+# Cue
+
+Cue is an independent, native GNOME task client. It uses GTK 4 and libadwaita
+through PyGObject, SQLite for offline storage, and the desktop keyring for credentials.
+
+## Run on GNOME
+
+On Fedora, the runtime packages are `gtk4`, `libadwaita`, `python3-gobject`,
+`python3-cairo` and `libsecret`. Cue uses GTK 4.16 or newer and libadwaita 1.5 or
+newer.
+
+```sh
+make demo   # Sample tasks in a temporary library
+make run    # Your own task library
+make check  # Local tests and desktop entry validation
+```
+
+Install the launcher, icon and D-Bus service to try notifications and dock badges
+in a GNOME login session. To install for your user, run
+`make install PREFIX="$HOME/.local"` with `~/.local/bin` on your session's PATH.
+The installed app is available as **Cue** from the app grid.
+The installer refreshes the running session's D-Bus service list when available.
+After an update, choose **Menu → Quit Cue** and reopen the app to load the
+installed version. Closing the window can leave Cue running in the background.
+
+Under **Preferences**, choose Follow System, Light or Dark. Enable **Keep
+Running After Closing the Window** to leave reminders and sync active when you
+press X. **Start at Login** is optional. **Quit Cue** stops processing for the
+current session. Notifications open their task and support completing or snoozing
+it for ten minutes. Reminders that become due while the session is suspended
+are checked when it resumes.
+
+In Task Details, pick a reminder date and use the clock button to choose the
+hour and minute, or type the time directly. Use **Add a subtask…** to create a
+subtask. You can check it off under its parent or open it to edit it.
+Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
+as single-level checklist items with a title and completion state.
+
+Pin Cue in Dash to Dock and enable notification counters under **Show Icons
+Emblems** to see a badge for uncleared GNOME notifications.
+
+## Accounts and migration
+
+- **Tasks.org Cloud** uses the CalDAV URL, username and app password shown when
+  you [create an app password](https://tasks.org/docs/app_passwords/).
+- **CalDAV** requires a server that exposes a VTODO task list. Use its HTTPS
+  CalDAV URL and account or app password. HTTP is accepted only for loopback
+  development servers.
+- **Microsoft To Do** can sign in through GNOME Online Accounts. Select
+  **Add Account → Microsoft To Do**, then use an existing Microsoft 365
+  account or follow GNOME's sign-in prompt in your browser. Keep **Calendars**
+  enabled for that account in **Settings → Online Accounts** so Cue can use its
+  task access. Cue loads the account's lists, tasks, and assigned categories.
+  Work or school accounts can be subject to their organization's consent policy.
+  GNOME manages the credentials for this connection.
+
+Accounts shows which list is syncing. Use an account's **Remove from Cue**
+button to disconnect it locally. Choose **Keep Local Copy** to keep its
+downloaded tasks and unsynced changes under **On This Device**.
+
+Right-click a sidebar list or use its gear menu to change its color. Today and
+Upcoming show that list's name and color next to each task. Use the eye button
+to hide a list from the sidebar and combined views. **Menu → Show Hidden Lists**
+reveals hidden lists so you can open or restore them individually.
+To create a list, hover over its account heading and click **+**.
+
+### Optional direct Microsoft sign-in for distributors
+
+To ship browser sign-in under Cue's own name, register the build once with
+[Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app).
+Use the **Mobile and desktop applications** platform, the redirect URI
+`http://localhost`, and the delegated Microsoft Graph permission
+`Tasks.ReadWrite`. Choose the registration option for accounts in any
+organization and personal Microsoft accounts.
+
+Set `CUE_MICROSOFT_CLIENT_ID` to Cue's public Application (Client) ID when running
+`make install`. The installed app remembers it across updates. You can also
+set the environment variable when running from source. The app uses PKCE and
+needs no client secret.
+
+### Migrate from Microsoft To Do
+
+For migration, sync both accounts, then choose **Accounts → Migrate…** on the
+Microsoft account. Select an existing Tasks.org or CalDAV destination list.
+Cue previews the mapping, copies the tasks and reads them back from the
+destination. Repeating the same migration skips previous copies in that list.
+The Microsoft originals remain available in the source account.
+
+Cue migrates titles, notes, due dates, reminders, priority, completion and
+subtasks into one selected list. Attachments, recurrence and sharing are outside
+this migration.
+CalDAV sync preserves untouched iCalendar metadata, and Cue leaves conflicting
+local edits pending for review. The sync and migration tests use fixtures. Live
+provider interoperability and GNOME Shell notification delivery need real
+accounts and an installed desktop session to verify.
+
+The launcher is adapted from [Tasks.org artwork](https://github.com/tasks/tasks/blob/main/graphics/icon.svg),
+distributed by that project under the [GNU GPL v3](https://github.com/tasks/tasks/blob/main/LICENSE).

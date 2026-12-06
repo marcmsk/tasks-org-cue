@@ -1,0 +1,195 @@
+<div id="cue-workload-preview" class="viz-dotted-background">
+  <section class="cue-calendar" aria-labelledby="cue-calendar-month">
+    <h2 id="cue-calendar-month">December 2026</h2>
+    <div class="cue-weekdays" aria-hidden="true">
+      <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
+    </div>
+    <div class="cue-dates" role="group" aria-label="December dates"></div>
+  </section>
+</div>
+<style>
+  #cue-workload-preview {
+    display: grid;
+    justify-items: center;
+    padding-block: 20px;
+  }
+  #cue-workload-preview .cue-calendar {
+    --cue-background: #262628;
+    --cue-text: #f2f1f0;
+    --cue-muted: #adabaa;
+    --cue-mark: #787673;
+    --cue-progress: #66d99a;
+    --cue-progress-shadow: #66d99a99;
+    --cue-selection: #3584e4;
+    box-sizing: border-box;
+    width: min(100%, 340px);
+    padding: 14px 12px 12px;
+    background: var(--cue-background);
+    color: var(--cue-text);
+    border-radius: 12px;
+    font: 14px system-ui, sans-serif;
+  }
+  #cue-workload-preview h2 {
+    margin: 0 0 10px;
+    text-align: center;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  #cue-workload-preview .cue-weekdays,
+  #cue-workload-preview .cue-dates {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    justify-items: stretch;
+    text-align: center;
+  }
+  #cue-workload-preview .cue-weekdays {
+    margin-bottom: 3px;
+    color: var(--cue-muted);
+    font-size: 12px;
+  }
+  #cue-workload-preview button {
+    position: relative;
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    isolation: isolate;
+  }
+  #cue-workload-preview button:hover {
+    background: #333335;
+  }
+  #cue-workload-preview button[aria-pressed="true"]:not([aria-current="date"]) {
+    background: var(--cue-selection);
+  }
+  #cue-workload-preview .cue-empty[aria-pressed="false"]:not(:hover, :focus-visible) {
+    color: color-mix(in srgb, var(--cue-text) 65%, transparent);
+  }
+  #cue-workload-preview .cue-past[aria-pressed="false"]:not(:hover, :focus-visible) {
+    color: color-mix(in srgb, var(--cue-text) 40%, transparent);
+  }
+  #cue-workload-preview button:focus-visible {
+    outline: 2px solid #78b5ff;
+    outline-offset: -2px;
+  }
+  #cue-workload-preview svg {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 36px;
+    height: 36px;
+    transform: translate(-50%, -50%);
+    z-index: -1;
+    color: var(--cue-mark);
+    pointer-events: none;
+  }
+  #cue-workload-preview .cue-selection {
+    fill: transparent;
+  }
+  #cue-workload-preview [aria-current="date"] svg {
+    overflow: visible;
+  }
+  #cue-workload-preview .cue-completion-arc {
+    filter: drop-shadow(0 0 2px var(--cue-progress-shadow));
+  }
+  #cue-workload-preview [aria-pressed="true"] svg {
+    color: color-mix(in srgb, var(--cue-text) 66%, transparent);
+  }
+  #cue-workload-preview [aria-pressed="true"] .cue-selection {
+    fill: var(--cue-selection);
+  }
+</style>
+<script>
+(() => {
+  const preview = document.getElementById("cue-workload-preview");
+  const dates = preview.querySelector(".cue-dates");
+  const today = 6;
+  const completedToday = 2;
+  const tasksDue = {2: 1, 4: 2, 6: 3, 8: 1, 9: 5, 11: 4, 15: 1, 18: 2, 22: 4, 24: 5, 30: 2};
+  const svgNS = "http://www.w3.org/2000/svg";
+
+  function shape(tag, attributes) {
+    const element = document.createElementNS(svgNS, tag);
+    for (const [key, value] of Object.entries(attributes)) {
+      element.setAttribute(key, value);
+    }
+    return element;
+  }
+
+  dates.append(document.createElement("span"));
+  for (let day = 1; day <= 31; day++) {
+    const count = tasksDue[day] ?? 0;
+    const isPast = day < today;
+    const isToday = day === today;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "cursor-interaction";
+    if (isPast) button.classList.add("cue-past");
+    else if (!isToday && count === 0) button.classList.add("cue-empty");
+    if (isToday) button.setAttribute("aria-current", "date");
+    const total = isToday ? count + completedToday : count;
+    const description = isToday
+      ? `${completedToday} of ${total} tasks due today completed`
+      : `${count} open ${count === 1 ? "task" : "tasks"} due`;
+    button.setAttribute("aria-label", `December ${day}, ${description}`);
+    button.setAttribute("aria-pressed", String(isToday));
+
+    const graphic = document.createElementNS(svgNS, "svg");
+    graphic.setAttribute("viewBox", "0 0 36 36");
+    graphic.setAttribute("aria-hidden", "true");
+    if (isToday) {
+      button.setAttribute("data-tooltip", description);
+      graphic.append(shape("circle", {cx: 18, cy: 18, r: 13, class: "cue-selection"}));
+      const ring = {
+        cx: 18,
+        cy: 18,
+        r: 15,
+        fill: "none",
+        stroke: "var(--cue-progress)",
+        "stroke-width": 1.8,
+      };
+      if (total > 0) {
+        graphic.append(shape("circle", {...ring, "stroke-opacity": 0.28}));
+        const progress = 100 * completedToday / total;
+        if (progress > 0) {
+          graphic.append(shape("circle", {
+            ...ring,
+            class: "cue-completion-arc",
+            pathLength: 100,
+            transform: "rotate(-90 18 18)",
+            "stroke-linecap": "round",
+            "stroke-dasharray": `${progress} ${100 - progress}`,
+          }));
+        }
+      }
+    } else if (!isPast && count > 0) {
+      const halfWidth = Math.min(10, count * 2);
+      graphic.append(shape("line", {
+        x1: 18 - halfWidth,
+        x2: 18 + halfWidth,
+        y1: 29,
+        y2: 29,
+        stroke: "currentColor",
+        "stroke-width": 1.5,
+        "stroke-linecap": "round",
+      }));
+    }
+    const numeral = document.createElement("span");
+    numeral.textContent = day;
+    button.append(graphic, numeral);
+    dates.append(button);
+  }
+
+  dates.addEventListener("click", (event) => {
+    const day = event.target.closest("button");
+    if (!day) return;
+    dates.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
+    day.setAttribute("aria-pressed", "true");
+  });
+})();
+</script>

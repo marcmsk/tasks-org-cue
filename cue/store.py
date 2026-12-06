@@ -1,0 +1,395 @@
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+
+FIELDS = ("title", "notes", "due", "reminder", "priority", "completed")
+RELATIONS = ("relation_uid", "parent_uid")
+LIST_COLORS = ("Blue", "Green", "Purple", "Orange", "Light Blue", "Red", "Teal", "Gray")
+TASK_BRANCH = """WITH RECURSIVE branch(id) AS (
+    SELECT id FROM tasks WHERE id=?
+    UNION
+    SELECT tasks.id FROM tasks JOIN branch ON tasks.parent_id=branch.id
+)"""
+
+
+def new_id():
+    return uuid4().hex
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path=None):
+        state = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        self.path = Path(path) if path else state / "cue/tasks.sqlite3"
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        with self.db() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+                    endpoint TEXT NOT NULL, username TEXT NOT NULL, message TEXT DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS lists (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT REFERENCES accounts(id),
+                    color INTEGER NOT NULL DEFAULT 0, remote_id TEXT, migration_key TEXT UNIQUE,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(account_id, remote_id)
+                );
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY, list_id TEXT NOT NULL REFERENCES lists(id),
+                    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due TEXT,
+                    reminder TEXT, priority INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0, completed_at TEXT,
+                    notified_for TEXT, snoozed_until TEXT, remote_id TEXT, remote_version TEXT,
+                    raw TEXT, dirty INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 0, sync_error TEXT, migration_key TEXT UNIQUE,
+                    parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, relation_uid TEXT, parent_uid TEXT,
+                    checklist_version TEXT, checklist_checked_at REAL,
+                    UNIQUE(list_id, remote_id)
+                );
+                CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due);
+                CREATE INDEX IF NOT EXISTS tasks_list ON tasks(list_id);
+                INSERT OR IGNORE INTO lists (id, name) VALUES ('inbox', 'Inbox');
+            """)
+            # Old Cue installations already have a tasks table.
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
+            for name, definition in (
+                ("parent_id", "TEXT REFERENCES tasks(id) ON DELETE SET NULL"),
+                ("relation_uid", "TEXT"),
+                ("parent_uid", "TEXT"),
+                ("checklist_version", "TEXT"),
+                ("checklist_checked_at", "REAL"),
+            ):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+            db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
+            if not any(row["name"] == "hidden" for row in db.execute("PRAGMA table_info(lists)")):
+                db.execute("ALTER TABLE lists ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+
+    @contextmanager
+    def db(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def query(self, sql, args=()):
+        with self.db() as db:
+            return [dict(row) for row in db.execute(sql, args)]
+
+    def setting(self, key, default=None):
+        rows = self.query("SELECT value FROM settings WHERE key=?", (key,))
+        return json.loads(rows[0]["value"]) if rows else default
+
+    def set_setting(self, key, value):
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, json.dumps(value)))
+
+    def accounts(self):
+        return self.query("SELECT * FROM accounts ORDER BY name")
+
+    def account_message(self, account_id, message):
+        with self.db() as db:
+            db.execute("UPDATE accounts SET message=? WHERE id=?", (message, account_id))
+
+    def add_account(self, account_id, kind, name, endpoint, username):
+        with self.db() as db:
+            db.execute("INSERT INTO accounts VALUES (?,?,?,?,?,?)",
+                       (account_id, kind, name, endpoint, username, "Waiting to sync"))
+
+    def remove_account(self, account_id, *, keep_local):
+        account_lists = "SELECT id FROM lists WHERE account_id=?"
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if keep_local:
+                db.execute(f"DELETE FROM tasks WHERE list_id IN ({account_lists}) AND deleted=1", (account_id,))
+                db.execute(f"""UPDATE tasks SET remote_id=NULL, remote_version=NULL,
+                    dirty=0, sync_error=NULL, relation_uid=NULL, parent_uid=NULL, migration_key=NULL,
+                    checklist_version=NULL, checklist_checked_at=NULL
+                    WHERE list_id IN ({account_lists})""", (account_id,))
+                db.execute("UPDATE lists SET account_id=NULL, remote_id=NULL, migration_key=NULL WHERE account_id=?",
+                           (account_id,))
+            else:
+                db.execute(f"DELETE FROM tasks WHERE list_id IN ({account_lists})", (account_id,))
+                db.execute("DELETE FROM lists WHERE account_id=?", (account_id,))
+            db.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+
+    def lists(self, account_id=None):
+        sql = "SELECT * FROM lists"
+        if account_id is None:
+            return self.query(sql + " ORDER BY id!='inbox', name COLLATE NOCASE")
+        return self.query(sql + " WHERE account_id=? ORDER BY name COLLATE NOCASE", (account_id,))
+
+    def add_list(self, name):
+        list_id = new_id()
+        with self.db() as db:
+            color = db.execute("SELECT COUNT(*) FROM lists").fetchone()[0] % len(LIST_COLORS)
+            db.execute("INSERT INTO lists(id, name, color) VALUES (?,?,?)", (list_id, name, color))
+        return list_id
+
+    def set_list_color(self, list_id, color):
+        if color not in range(len(LIST_COLORS)):
+            raise ValueError("Invalid list color")
+        with self.db() as db:
+            db.execute("UPDATE lists SET color=? WHERE id=?", (color, list_id))
+
+    def set_list_hidden(self, list_id, hidden):
+        with self.db() as db:
+            db.execute("UPDATE lists SET hidden=? WHERE id=?", (int(hidden), list_id))
+
+    def upsert_remote_list(self, account_id, href, name):
+        with self.db() as db:
+            color = db.execute("SELECT COUNT(*) FROM lists").fetchone()[0] % len(LIST_COLORS)
+            db.execute("""INSERT INTO lists(id,name,account_id,color,remote_id) VALUES (?,?,?,?,?)
+                ON CONFLICT(account_id,remote_id) DO UPDATE SET name=excluded.name""",
+                       (new_id(), name, account_id, color, href))
+            return db.execute("SELECT id FROM lists WHERE account_id=? AND remote_id=?",
+                              (account_id, href)).fetchone()[0]
+
+    def tasks(self):
+        return self.query("""SELECT tasks.*, lists.name AS list_name, lists.account_id, lists.color AS list_color,
+            accounts.kind AS account_kind
+            FROM tasks JOIN lists ON lists.id=tasks.list_id
+            LEFT JOIN accounts ON accounts.id=lists.account_id WHERE deleted=0
+            ORDER BY completed, due IS NULL, due, COALESCE(NULLIF(priority, 0), 5), title COLLATE NOCASE""")
+
+    def task(self, task_id):
+        rows = self.query("""SELECT tasks.*, accounts.kind AS account_kind FROM tasks
+            JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
+            WHERE tasks.id=? AND tasks.deleted=0""", (task_id,))
+        return rows[0] if rows else None
+
+    def add_task(self, list_id, title, due=None):
+        task_id = new_id()
+        with self.db() as db:
+            db.execute("""INSERT INTO tasks(id,list_id,title,due,dirty)
+                SELECT ?,id,?,?,account_id IS NOT NULL FROM lists WHERE id=?""",
+                       (task_id, title, due, list_id))
+        return task_id
+
+    def add_subtask(self, parent_id, title):
+        task_id = new_id()
+        with self.db() as db:
+            row = db.execute("""INSERT INTO tasks(id,list_id,parent_id,title,dirty)
+                SELECT ?,tasks.list_id,tasks.id,?,lists.account_id IS NOT NULL FROM tasks
+                JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
+                WHERE tasks.id=? AND tasks.deleted=0
+                AND (accounts.kind IS NOT 'microsoft' OR (tasks.parent_id IS NULL AND tasks.parent_uid IS NULL))""",
+                             (task_id, title, parent_id))
+            return task_id if row.rowcount else None
+
+    def edit_task(self, task_id, changes):
+        if set(changes) - set(FIELDS):
+            raise ValueError("Unknown task field")
+        with self.db() as db:
+            current = db.execute("SELECT * FROM tasks WHERE id=? AND deleted=0",
+                                 (task_id,)).fetchone()
+            if not current:
+                return
+            updates = {key: value for key, value in changes.items() if current[key] != value}
+            if not updates:
+                return
+            if "completed" in updates:
+                updates["completed_at"] = utc_now() if updates["completed"] else None
+            if "reminder" in updates or "completed" in updates:
+                updates.update(notified_for=None, snoozed_until=None)
+            fields = ", ".join(f"{key}=?" for key in updates)
+            db.execute(f"""UPDATE tasks SET {fields}, revision=revision+1, sync_error=NULL,
+                dirty=EXISTS(SELECT 1 FROM lists WHERE id=list_id AND account_id IS NOT NULL)
+                WHERE id=?""", (*updates.values(), task_id))
+
+    def delete_task(self, task_id):
+        with self.db() as db:
+            db.execute(TASK_BRANCH + """UPDATE tasks SET deleted=1, dirty=1, revision=revision+1
+                WHERE id IN (SELECT id FROM branch) AND deleted=0
+                    AND EXISTS(SELECT 1 FROM lists WHERE id=list_id AND account_id IS NOT NULL)""",
+                       (task_id,))
+            db.execute(TASK_BRANCH + "DELETE FROM tasks WHERE id IN (SELECT id FROM branch) AND deleted=0",
+                       (task_id,))
+
+    def descendant_count(self, task_id):
+        return self.query(TASK_BRANCH + """SELECT count(*) AS total FROM branch JOIN tasks USING(id)
+            WHERE deleted=0 AND id!=?""", (task_id, task_id))[0]["total"]
+
+    def waiting_children(self, task_id):
+        return bool(self.query("SELECT 1 FROM tasks WHERE parent_id=? AND deleted=1 LIMIT 1", (task_id,)))
+
+    def pending(self, list_id):
+        rows = self.query("SELECT * FROM tasks WHERE list_id=?", (list_id,))
+        parents = {row["id"]: row["parent_id"] for row in rows}
+
+        def order(row):
+            depth = 0
+            parent_id = row["parent_id"]
+            while parent_id:
+                depth += 1
+                parent_id = parents.get(parent_id)
+            return (-depth - 1) if row["deleted"] else depth
+
+        return sorted((row for row in rows if row["dirty"]), key=order)
+
+    def sync_parent(self, task_id):
+        rows = self.query("SELECT id, remote_id, relation_uid, deleted FROM tasks WHERE id=?", (task_id,))
+        return rows[0] if rows else None
+
+    def sync_error(self, task_id, message):
+        with self.db() as db:
+            db.execute("UPDATE tasks SET sync_error=? WHERE id=?", (message, task_id))
+
+    def note_upload(self, task, remote=None):
+        with self.db() as db:
+            if remote is None:
+                db.execute("DELETE FROM tasks WHERE id=? AND revision=? AND deleted=1",
+                           (task["id"], task["revision"]))
+            else:
+                db.execute("""UPDATE tasks SET remote_id=?, remote_version=?, raw=?, relation_uid=?, parent_uid=?,
+                    dirty=CASE WHEN revision=? THEN 0 ELSE dirty END, sync_error=NULL WHERE id=?""",
+                           (remote["remote_id"], remote["remote_version"], remote["raw"],
+                            remote.get("relation_uid"), remote.get("parent_uid"),
+                            task["revision"], task["id"]))
+
+    def cached_checklists(self, list_id, since):
+        rows = self.query("""SELECT remote_id, parent_uid, raw, checklist_version, checklist_checked_at
+            FROM tasks WHERE list_id=? AND remote_id IS NOT NULL""", (list_id,))
+        cached = {row["remote_id"]: (row["checklist_version"], []) for row in rows
+                  if row["checklist_checked_at"] is not None and row["checklist_checked_at"] >= since}
+        for row in rows:
+            if row["parent_uid"] in cached and row["raw"]:
+                cached[row["parent_uid"]][1].append(row["raw"])
+        return cached
+
+    def reconcile(self, list_id, remote_tasks, *, complete=True, checked_parents=None):
+        with self.db() as db:
+            old = {row["remote_id"]: row for row in db.execute(
+                "SELECT * FROM tasks WHERE list_id=? AND remote_id IS NOT NULL", (list_id,))}
+            for remote in remote_tasks:
+                prior = old.pop(remote["remote_id"], None)
+                if prior and prior["dirty"]:
+                    continue
+                if prior and all(prior[field] == remote.get(field)
+                                 for field in ("remote_version", "raw", *RELATIONS)):
+                    continue
+                values = [remote[field] for field in FIELDS]
+                relations = [remote.get(field) for field in RELATIONS]
+                if prior:
+                    same_reminder = prior["reminder"] == remote["reminder"] and not remote["completed"]
+                    db.execute("""UPDATE tasks SET title=?,notes=?,due=?,reminder=?,priority=?,
+                        completed=?,completed_at=?,remote_version=?,raw=?,notified_for=?,snoozed_until=?,
+                        relation_uid=?,parent_uid=?
+                        WHERE id=? AND dirty=0""",
+                               (*values, remote.get("completed_at"), remote["remote_version"], remote["raw"],
+                                prior["notified_for"] if same_reminder else None,
+                                prior["snoozed_until"] if same_reminder else None, *relations, prior["id"]))
+                else:
+                    db.execute("""INSERT INTO tasks(id,list_id,title,notes,due,reminder,priority,completed,
+                        completed_at,remote_id,remote_version,raw,relation_uid,parent_uid)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                               (new_id(), list_id, *values, remote.get("completed_at"),
+                                remote["remote_id"], remote["remote_version"], remote["raw"], *relations))
+            db.executemany("DELETE FROM tasks WHERE id=? AND dirty=0",
+                           [(row["id"],) for row in old.values() if not row["dirty"]
+                            and (complete or checked_parents and row["parent_uid"] in checked_parents)])
+            if checked_parents:
+                checked_at = datetime.now(timezone.utc).timestamp()
+                db.executemany("UPDATE tasks SET checklist_version=?, checklist_checked_at=? WHERE list_id=? AND remote_id=?",
+                               [(version, checked_at, list_id, uid) for uid, version in checked_parents.items()])
+            self.link_remote_tasks(db, list_id)
+
+    @staticmethod
+    def link_remote_tasks(db, list_id):
+        rows = list(db.execute("""SELECT id,parent_id,relation_uid,parent_uid,remote_id,dirty,deleted
+            FROM tasks WHERE list_id=?""", (list_id,)))
+        by_uid = {}
+        for row in rows:
+            uid = row["relation_uid"]
+            if uid and not row["deleted"]:
+                by_uid[uid] = row["id"] if uid not in by_uid else None
+        clean = {row["id"]: row for row in rows if row["remote_id"] and not row["dirty"]}
+        parents = {row["id"]: (by_uid.get(row["parent_uid"]) if row["id"] in clean else row["parent_id"])
+                   for row in rows}
+        visited = set()
+        for task_id in parents:
+            chain = {}
+            cursor = task_id
+            while cursor and cursor not in visited and cursor not in chain:
+                chain[cursor] = len(chain)
+                cursor = parents.get(cursor)
+            if cursor in chain:
+                for member, position in chain.items():
+                    if position >= chain[cursor] and member in clean:
+                        parents[member] = None
+            visited.update(chain)
+        db.executemany("UPDATE tasks SET parent_id=? WHERE id=?",
+                       [(parents[key], key) for key, row in clean.items() if parents[key] != row["parent_id"]])
+
+    def due_reminders(self):
+        now = utc_now()
+        return self.query("""SELECT * FROM tasks WHERE deleted=0 AND completed=0
+            AND COALESCE(snoozed_until, reminder) <= ?
+            AND notified_for IS NOT COALESCE(snoozed_until, reminder)""", (now,))
+
+    def record_notification(self, task):
+        stamp = task["snoozed_until"] or task["reminder"]
+        with self.db() as db:
+            db.execute("""UPDATE tasks SET notified_for=? WHERE id=?
+                AND COALESCE(snoozed_until,reminder)=?""", (stamp, task["id"], stamp))
+
+    def snooze(self, task_id, until):
+        with self.db() as db:
+            db.execute("UPDATE tasks SET snoozed_until=?,notified_for=NULL WHERE id=? AND deleted=0",
+                       (until, task_id))
+
+    def active_reminders(self):
+        return self.query("""SELECT id, list_id FROM tasks WHERE deleted=0 AND completed=0
+            AND COALESCE(snoozed_until,reminder)<=? ORDER BY COALESCE(snoozed_until,reminder)""",
+                          (utc_now(),))
+
+    def migration_tasks(self, source_id):
+        return self.query("""SELECT tasks.*, lists.name AS list_name FROM tasks
+            JOIN lists ON lists.id=tasks.list_id WHERE account_id=? AND deleted=0
+            ORDER BY lists.name, tasks.title""", (source_id,))
+
+    def queue_migration(self, source_id, target_list_id):
+        with self.db() as db:
+            rows = db.execute("""SELECT tasks.*, lists.name AS source_list FROM tasks JOIN lists
+                ON lists.id=tasks.list_id WHERE account_id=? AND deleted=0""", (source_id,)).fetchall()
+            copies = {}
+            added = []
+            for source in rows:
+                key = f"{source['id']}:{target_list_id}"
+                copy_id = new_id()
+                result = db.execute("""INSERT INTO tasks
+                    (id,list_id,title,notes,due,reminder,priority,completed,completed_at,dirty,migration_key)
+                    VALUES (?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(migration_key) DO NOTHING""",
+                                    (copy_id, target_list_id, source["title"], source["notes"],
+                                     source["due"], source["reminder"], source["priority"],
+                                     source["completed"], source["completed_at"], key))
+                if result.rowcount:
+                    added.append((copy_id, source["parent_id"]))
+                else:
+                    copy_id = db.execute("SELECT id FROM tasks WHERE migration_key=?", (key,)).fetchone()[0]
+                copies[source["id"]] = copy_id
+            db.executemany("UPDATE tasks SET parent_id=? WHERE id=?",
+                           [(copies[parent], key) for key, parent in added if parent in copies])
+            return len(added)

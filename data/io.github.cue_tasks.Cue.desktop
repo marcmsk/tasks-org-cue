@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cue
+Comment=Manage tasks and reminders
+Exec=cue
+Icon=io.github.cue_tasks.Cue
+Terminal=false
+Categories=Office;ProjectManagement;GTK;GNOME;
+Keywords=Tasks;To Do;Reminders;CalDAV;
+DBusActivatable=true
+StartupNotify=true

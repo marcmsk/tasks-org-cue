@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+import runpy
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+installed = root.parent / "share" / "cue"
+if not (root / "cue").is_dir():
+    sys.path.insert(0, str(installed))
+runpy.run_module("cue", run_name="__main__")

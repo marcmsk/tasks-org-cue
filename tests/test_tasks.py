@@ -1,0 +1,391 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree as ET
+
+from cue import online_accounts
+from cue.providers import CalDAV, Microsoft, ResponseError, SyncError, graph_checklist, graph_fields, graph_task
+from cue.providers import parse_ical, render_ical
+from cue.store import Store
+from cue.sync import make_provider, sync_account, sync_list, verify_migration
+
+
+ICS = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VTODO
+UID:server-task
+SUMMARY:Train tickets
+DESCRIPTION:Notes\\, preserved
+DUE;VALUE=DATE:20261208
+X-EXAMPLE-METADATA:keep
+PRIORITY:1
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER;VALUE=DATE-TIME:20261208T090000Z
+END:VALARM
+END:VTODO
+END:VCALENDAR
+"""
+
+
+def task(raw=ICS):
+    return parse_ical(raw, "https://example.test/tasks/server-task.ics", '"1"')
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "tasks.sqlite3")
+
+    def test_reminder_debounce_and_completion(self):
+        key = self.store.add_task("inbox", "Take a walk")
+        self.store.edit_task(key, {"reminder": "2020-01-01T10:00:00+00:00"})
+        first = self.store.due_reminders()
+        self.assertEqual([row["id"] for row in first], [key])
+        self.store.record_notification(first[0])
+        self.assertEqual(self.store.due_reminders(), [])
+        self.store.snooze(key, "2099-01-01T10:00:00+00:00")
+        self.assertEqual(self.store.active_reminders(), [])
+        self.store.edit_task(key, {"completed": 1})
+        self.assertTrue(self.store.task(key)["completed_at"])
+        self.assertEqual(self.store.due_reminders(), [])
+
+    def test_dirty_local_edit_is_not_overwritten(self):
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Tasks")
+        self.store.reconcile(list_id, [task()])
+        saved = self.store.tasks()[0]
+        self.store.edit_task(saved["id"], {"title": "Local edit"})
+        self.store.reconcile(list_id, [dict(task(), title="Server edit", remote_version='"2"')])
+        self.assertEqual(self.store.task(saved["id"])["title"], "Local edit")
+        self.assertEqual(self.store.pending(list_id)[0]["remote_version"], '"1"')
+
+    def test_disconnect_can_keep_lists_and_unsynced_changes(self):
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Trips")
+        self.store.reconcile(list_id, [task()])
+        parent = self.store.tasks()[0]["id"]
+        self.store.edit_task(parent, {"title": "Local edit"})
+        child = self.store.add_subtask(parent, "Pack a bag")
+        deleted = self.store.add_subtask(parent, "Discarded")
+        self.store.delete_task(deleted)
+        self.assertIn(deleted, {item["id"] for item in self.store.pending(list_id) if item["deleted"]})
+        self.store.set_list_color(list_id, 6)
+        self.assertEqual(self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Rail Trips"), list_id)
+        self.assertEqual(self.store.lists("dav")[0]["color"], 6)
+
+        self.store.remove_account("dav", keep_local=True)
+
+        self.assertEqual(self.store.accounts(), [])
+        local = next(item for item in self.store.lists() if item["id"] == list_id)
+        self.assertIsNone(local["account_id"])
+        self.assertEqual(local["color"], 6)
+        self.assertEqual(self.store.task(parent)["title"], "Local edit")
+        self.assertIsNone(self.store.task(parent)["remote_id"])
+        self.assertEqual(self.store.task(child)["parent_id"], parent)
+        self.assertFalse(self.store.query("SELECT id FROM tasks WHERE id=?", (deleted,)))
+        self.assertFalse(self.store.pending(list_id))
+
+    def test_disconnect_discards_only_the_selected_accounts_cache(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:old", "")
+        self.store.add_account("other", "microsoft", "Microsoft To Do", "goa:active", "")
+        old = self.store.upsert_remote_list("ms", "work", "Work")
+        active = self.store.upsert_remote_list("other", "work", "Work")
+        self.store.add_subtask(self.store.add_task(old, "Parent"), "Child")
+        surviving = self.store.add_task(active, "Other account task")
+        inbox = self.store.add_task("inbox", "Inbox task")
+
+        self.store.remove_account("ms", keep_local=False)
+
+        self.assertEqual([item["id"] for item in self.store.accounts()], ["other"])
+        self.assertEqual({item["id"] for item in self.store.lists()}, {"inbox", active})
+        self.assertEqual({item["id"] for item in self.store.tasks()}, {inbox, surviving})
+
+    def test_subtask_schema_upgrade_preserves_tasks(self):
+        separate = Path(self.tmp.name) / "legacy.sqlite3"
+        with sqlite3.connect(separate) as db:
+            db.executescript("""CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, list_id TEXT, title TEXT, due TEXT
+            );
+            INSERT INTO tasks VALUES ('original', 'inbox', 'An existing task', NULL);""")
+        for _startup in range(2):
+            Store(separate)
+        with sqlite3.connect(separate) as db:
+            self.assertEqual(db.execute("SELECT title,parent_id FROM tasks").fetchall(),
+                             [("An existing task", None)])
+
+    def test_list_visibility_survives_upgrade_and_sync(self):
+        legacy = Path(self.tmp.name) / "legacy-lists.sqlite3"
+        with sqlite3.connect(legacy) as db:
+            db.executescript("""CREATE TABLE lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT,
+                color INTEGER NOT NULL DEFAULT 0, remote_id TEXT, migration_key TEXT UNIQUE,
+                UNIQUE(account_id, remote_id));
+                INSERT INTO lists (id, name, color) VALUES ('old-list', 'Saved', 3);""")
+        upgraded = Store(legacy)
+        saved = next(item for item in upgraded.lists() if item["id"] == "old-list")
+        self.assertEqual((saved["name"], saved["color"], saved["hidden"]), ("Saved", 3, 0))
+        upgraded.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        linked = upgraded.upsert_remote_list("ms", "work", "Work")
+        upgraded.set_list_hidden(linked, True)
+        reopened = Store(legacy)
+        self.assertEqual(reopened.upsert_remote_list("ms", "work", "Renamed"), linked)
+        self.assertEqual(reopened.lists("ms")[0]["hidden"], 1)
+
+    def test_local_subtasks_persist_and_delete_as_a_branch(self):
+        parent = self.store.add_task("inbox", "Parent")
+        child = self.store.add_subtask(parent, "Child")
+        step = self.store.add_subtask(child, "Nested step")
+        reopened = Store(self.store.path)
+        reopened.edit_task(child, {"completed": 1})
+        self.assertEqual(reopened.task(child)["parent_id"], parent)
+        self.assertEqual(reopened.task(child)["completed"], 1)
+        self.assertEqual(reopened.task(step)["parent_id"], child)
+        self.assertEqual(reopened.descendant_count(parent), 2)
+        reopened.delete_task(parent)
+        self.assertFalse(reopened.tasks())
+
+    def test_remote_subtasks_link_when_parent_arrives_and_cycles_stay_visible(self):
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Tasks")
+        parent = dict(task(), title="Parent")
+        child = dict(task(), remote_id="child.ics", title="Child", relation_uid="child",
+                     parent_uid=parent["relation_uid"])
+        self.store.reconcile(list_id, [child, parent])
+        rows = {item["title"]: item for item in self.store.tasks()}
+        self.assertEqual(rows["Child"]["parent_id"], rows["Parent"]["id"])
+        self.store.reconcile(list_id, [child, dict(parent, parent_uid="child")])
+        self.assertTrue(all(item["parent_id"] is None for item in self.store.tasks()))
+
+    def test_microsoft_subtasks_sync_after_new_parent(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        list_id = self.store.upsert_remote_list("ms", "my-list", "Source")
+        parent = self.store.add_task(list_id, "Plan visit")
+        child = self.store.add_subtask(parent, "Book train")
+        self.assertIsNone(self.store.add_subtask(child, "Cannot nest a Microsoft checklist"))
+        with patch("cue.providers.token_request", return_value={"access_token": "fixture"}):
+            provider = Microsoft("app", "fixture", lambda *_: None)
+        with patch.object(provider, "api", side_effect=[
+            {"value": []},
+            {"id": "parent", "title": "Plan visit", "lastModifiedDateTime": "version"},
+            {"id": "child", "displayName": "Book train", "isChecked": False},
+        ]) as api:
+            self.assertEqual(sync_list(self.store, list_id, "my-list", provider), [])
+        self.assertEqual(api.call_args_list[2].args[:2],
+                         ("POST", "me/todo/lists/my-list/tasks/parent/checklistItems"))
+        self.assertEqual(self.store.task(child)["parent_id"], parent)
+        self.assertFalse(self.store.pending(list_id))
+
+    def test_account_sync_publishes_all_lists_before_fetching_any_tasks(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        account = self.store.accounts()[0]
+        with patch("cue.providers.token_request", return_value={"access_token": "fixture"}):
+            provider = Microsoft("app", "fixture", lambda *_: None)
+        progress_reports = []
+
+        def progress(account_id, message, refresh):
+            self.assertEqual(account_id, "ms")
+            if refresh:
+                self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
+            progress_reports.append((message, [item["title"] for item in self.store.tasks()]))
+
+        def tasks(remote_id):
+            self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
+            if remote_id == "tasks":
+                raise SyncError("Try syncing Tasks again later.")
+            if remote_id == "personal":
+                return [graph_task({"id": "coffee", "title": "Buy coffee", "categories": ["Errands"]})]
+            return []
+
+        with patch.object(provider, "lists", return_value=[("tasks", "Tasks"), ("personal", "Personal"), ("work", "Work")]):
+            with patch.object(provider, "tasks", side_effect=tasks):
+                lists, message = sync_account(self.store, account, provider=provider, progress=progress)
+        self.assertEqual(len(lists), 3)
+        self.assertEqual(message, "Try syncing Tasks again later.")
+        self.assertEqual(self.store.tasks()[0]["title"], "Buy coffee")
+        self.assertEqual(progress_reports[0], ("Finding task lists…", []))
+        self.assertEqual(progress_reports[-2], ("Syncing 3 of 3 · Work", ["Buy coffee"]))
+        self.assertEqual(progress_reports[-1], (None, ["Buy coffee"]))
+
+    def test_remote_branch_removes_children_before_parent(self):
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Tasks")
+        self.store.reconcile(list_id, [task(), dict(task(), remote_id="child.ics", relation_uid="child",
+                                                  parent_uid=task()["relation_uid"])])
+        parent = next(item for item in self.store.tasks() if not item["parent_id"])
+        self.store.delete_task(parent["id"])
+        queue = self.store.pending(list_id)
+        self.assertEqual([item["relation_uid"] for item in queue], ["child", parent["relation_uid"]])
+        self.assertTrue(self.store.waiting_children(parent["id"]))
+        self.store.note_upload(queue[0])
+        self.assertFalse(self.store.waiting_children(parent["id"]))
+
+    def test_migration_preserves_source_is_idempotent_and_verifies(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
+        source = self.store.upsert_remote_list("ms", "list", "Source")
+        target_url = "https://example.test/tasks/"
+        target = self.store.upsert_remote_list("dav", target_url, "Destination")
+        parent = graph_task({"id": "parent", "title": "Train tickets", "lastModifiedDateTime": "version"})
+        child = graph_checklist("parent", {"id": "step", "displayName": "Find seats", "isChecked": True})
+        self.store.reconcile(source, [child, parent])
+        self.assertEqual(self.store.queue_migration("ms", target), 2)
+        self.assertEqual(self.store.queue_migration("ms", target), 0)
+
+        class FakeDestination:
+            copies = {}
+
+            def tasks(self, _url):
+                return list(self.copies.values())
+
+            def write(self, url, pending, _remote):
+                href = url + pending["id"] + ".ics"
+                raw = render_ical(pending)
+                self.copies[href] = parse_ical(raw, href, '"1"')
+                return self.copies[href]
+
+        fake = FakeDestination()
+        with patch("cue.sync.make_provider", return_value=fake):
+            self.assertEqual(verify_migration(self.store, target, "ms"), (2, 2))
+            self.assertEqual(verify_migration(self.store, target, "ms"), (2, 2))
+        copied = {item["title"]: item for item in fake.copies.values()}
+        self.assertEqual(copied["Find seats"]["parent_uid"], copied["Train tickets"]["relation_uid"])
+        self.assertEqual(len(self.store.migration_tasks("ms")), 2)
+
+
+class ProviderTest(unittest.TestCase):
+    def test_microsoft_online_account_uses_only_the_selected_gnome_token(self):
+        def fixture(identifier, provider):
+            account = SimpleNamespace(props=SimpleNamespace(
+                id=identifier, provider_type=provider, is_temporary=False,
+                calendar_disabled=False, attention_needed=False))
+            oauth = Mock()
+            oauth.call_get_access_token_sync.return_value = ("fixture-token", 60)
+            return SimpleNamespace(get_account=lambda: account, get_calendar=lambda: object(),
+                                   get_oauth2_based=lambda: oauth)
+
+        selected = fixture("selected", "ms_graph")
+        others = [fixture("other", "ms_graph"), fixture("google", "google")]
+        client = SimpleNamespace(get_accounts=lambda: [*others, selected])
+        library = SimpleNamespace(Client=SimpleNamespace(new_sync=lambda _: client))
+        account = {"id": "cue-account", "kind": "microsoft",
+                   "endpoint": online_accounts.ACCOUNT_PREFIX + "selected"}
+        with patch("cue.online_accounts.goa_library", return_value=library):
+            with patch("cue.sync.load_secret") as keyring:
+                provider = make_provider(account)
+                self.assertEqual(provider.headers["Authorization"], "Bearer fixture-token")
+                keyring.assert_not_called()
+            selected.get_account().props.calendar_disabled = True
+            with self.assertRaisesRegex(SyncError, "Enable Calendars"):
+                make_provider(account)
+        selected.get_oauth2_based().call_get_access_token_sync.assert_called_once_with(None)
+        for obj in others:
+            obj.get_oauth2_based().call_get_access_token_sync.assert_not_called()
+
+    def test_caldav_subtask_relation_preserves_other_links(self):
+        raw = ICS.replace("SUMMARY:Train tickets", "RELATED-TO:parent\n"
+                          "RELATED-TO;RELTYPE=SIBLING:other\nSUMMARY:Train tickets")
+        current = task(raw)
+        self.assertEqual(current["parent_uid"], "parent")
+        updated = render_ical(dict(current, id="task", title="Change seats"))
+        self.assertIn("RELATED-TO;RELTYPE=SIBLING:other", updated)
+        self.assertEqual(task(updated)["parent_uid"], "parent")
+        new = render_ical(dict(current, id="new", raw=None, parent_uid="server-task"))
+        self.assertIn("RELATED-TO;RELTYPE=PARENT:server-task", new)
+        self.assertEqual(task(new)["parent_uid"], "server-task")
+
+    def test_microsoft_checklist_fallback_and_conditional_update(self):
+        with patch("cue.providers.token_request", return_value={"access_token": "fixture"}):
+            provider = Microsoft("app", "fixture", lambda *_: None)
+        with patch.object(provider, "api", side_effect=[
+            ResponseError(400, {}),
+            {"value": [{"id": "parent", "title": "Task"}]},
+            {"value": [{"id": "step", "displayName": "First step", "isChecked": False}]},
+            {"id": "step", "displayName": "First step", "isChecked": True},
+        ]) as api:
+            parent, child = provider.tasks("list")
+            self.assertEqual(child["parent_uid"], parent["relation_uid"])
+            changed = provider.write("list", dict(child, completed=1, deleted=0), child)
+            self.assertEqual(changed["completed"], 1)
+        self.assertEqual(api.call_args.args,
+                         ("PATCH", "me/todo/lists/list/tasks/parent/checklistItems/step",
+                          {"displayName": "First step", "isChecked": True}))
+        with self.assertRaisesRegex(SyncError, "copy of this subtask changed"):
+            provider.write("list", dict(child, completed=1, deleted=0), changed)
+
+    def test_microsoft_creates_a_list_in_the_signed_in_account(self):
+        provider = Microsoft(None, None, None, access_token="fixture")
+        with patch.object(provider, "api", return_value={"id": "new-list", "displayName": "Travel"}) as api:
+            self.assertEqual(provider.create_list("Travel"), ("new-list", "Travel"))
+        api.assert_called_once_with("POST", "me/todo/lists", {"displayName": "Travel"})
+
+    def test_ical_patch_preserves_metadata_and_alarm(self):
+        original = dict(task(), id="local", title="A new title", completed_at=None)
+        modified = render_ical(original)
+        self.assertIn("X-EXAMPLE-METADATA:keep", modified)
+        self.assertEqual(task(modified)["title"], "A new title")
+        self.assertEqual(task(modified)["notes"], "Notes, preserved")
+        self.assertEqual(task(modified)["reminder"], "2026-12-08T09:00:00+00:00")
+
+    def test_ical_folding_and_completion(self):
+        original = dict(task(), id="local", raw=None, title="naïve " * 36, completed=1,
+                        completed_at="2026-12-08T10:00:00+00:00")
+        result = render_ical(original)
+        self.assertTrue(all(len(line.encode()) <= 75 for line in result.splitlines()))
+        self.assertEqual(task(result)["title"], original["title"])
+        self.assertEqual(task(result)["completed_at"], original["completed_at"])
+
+    def test_ical_deleting_an_alarm(self):
+        updated = dict(task(), id="local", completed_at=None, reminder=None)
+        self.assertNotIn("VALARM", render_ical(updated))
+
+    def test_caldav_rejects_an_origin_change_and_a_stale_edit(self):
+        provider = CalDAV("https://example.test/dav/", "user", "test")
+        with self.assertRaises(SyncError):
+            provider.url("https://other.example.test/dav/")
+        current = dict(task(), remote_version='"2"')
+        with self.assertRaisesRegex(SyncError, "server copy changed"):
+            provider.write("https://example.test/tasks/", dict(task(), deleted=0), current)
+
+    def test_tasks_listing_only_returns_vtodo_collections(self):
+        provider = CalDAV("https://example.test/dav/", "user", "test")
+        responses = [
+            b'''<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <d:response><d:href>/dav/</d:href><d:propstat><d:prop>
+            <c:calendar-home-set><d:href>/cal/</d:href></c:calendar-home-set></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>''',
+            b'''<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <d:response><d:href>/cal/tasks/</d:href><d:propstat><d:prop>
+            <d:displayname>My Tasks</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            <d:response><d:href>/cal/events/</d:href><d:propstat><d:prop>
+            <d:displayname>Events</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+            <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>''',
+        ]
+        with patch.object(provider, "fetch", side_effect=[(data, {}) for data in responses]):
+            self.assertEqual(provider.lists(), [("https://example.test/cal/tasks/", "My Tasks")])
+
+    def test_caldav_creates_a_vtodo_collection_under_the_calendar_home(self):
+        provider = CalDAV("https://example.test/dav/", "user", "test")
+        home = b'''<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <d:response><d:href>/dav/</d:href><d:propstat><d:prop>
+            <c:calendar-home-set><d:href>/cal/</d:href></c:calendar-home-set></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>'''
+        with patch.object(provider, "fetch", side_effect=[(home, {}), (b"", {})]) as fetch:
+            href, name = provider.create_list("Travel & tickets")
+        self.assertTrue(href.startswith("https://example.test/cal/"))
+        method, target, payload, _ = fetch.call_args.args
+        self.assertEqual((method, target), ("MKCALENDAR", href))
+        tree = ET.fromstring(payload)
+        self.assertEqual(tree.findtext(".//{DAV:}displayname"), name)
+        self.assertEqual(tree.find(".//{urn:ietf:params:xml:ns:caldav}comp").get("name"), "VTODO")
+
+    def test_microsoft_patch_does_not_replace_unchanged_html_notes(self):
+        original = graph_task({"id": "test", "title": "Train", "body": {"contentType": "html", "content": "<p>Return</p>"}})
+        change = dict(original, completed=1)
+        self.assertEqual(graph_fields(change), {"status": "completed"})
