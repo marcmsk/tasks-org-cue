@@ -81,6 +81,8 @@ class Application(Adw.Application):
         self.action("new-list", self.new_list)
         self.action("list-color", self.list_color, "s")
         self.action("toggle-list-hidden", self.toggle_list_hidden, "s")
+        self.action("toggle-list-favorite", self.toggle_list_favorite, "s")
+        self.action("search", lambda: self.present().search.grab_focus())
         self.action("sync-status", self.show_sync_status)
         hidden = Gio.SimpleAction.new_stateful("show-hidden-lists", None, GLib.Variant("b", False))
         hidden.connect("change-state", self.show_hidden_lists)
@@ -93,6 +95,7 @@ class Application(Adw.Application):
         self.action("snooze-task", self.snooze_task, "s")
         self.set_accels_for_action("app.quit", ["<Primary>q"])
         self.set_accels_for_action("app.sync", ["<Primary>r"])
+        self.set_accels_for_action("app.search", ["<Primary>f"])
         self.set_accels_for_action("app.preferences", ["<Primary>comma"])
         self.appearance = Adw.StyleManager.get_default()
         self.appearance.connect("notify::dark", self.theme_changed)
@@ -654,6 +657,12 @@ class Application(Adw.Application):
         if hidden and (task := window.tasks_by_id.get(window.task_id)) and task["list_id"] == list_id:
             window.close_details()
         window.refresh()
+
+    def toggle_list_favorite(self, list_id):
+        window = self.window
+        if window and (item := window.lists_by_id.get(list_id)):
+            self.store.set_list_favorite(list_id, not item["favorite"])
+            window.refresh()
 
     def accounts(self):
         if self.account_group is not None:

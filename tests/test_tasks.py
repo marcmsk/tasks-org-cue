@@ -177,7 +177,7 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT title,parent_id FROM tasks").fetchall(),
                              [("An existing task", None)])
 
-    def test_list_visibility_survives_upgrade_and_sync(self):
+    def test_list_preferences_survive_upgrade_and_sync(self):
         legacy = Path(self.tmp.name) / "legacy-lists.sqlite3"
         with sqlite3.connect(legacy) as db:
             db.executescript("""CREATE TABLE lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT,
@@ -186,13 +186,15 @@ class StoreTest(unittest.TestCase):
                 INSERT INTO lists (id, name, color) VALUES ('old-list', 'Saved', 3);""")
         upgraded = Store(legacy)
         saved = next(item for item in upgraded.lists() if item["id"] == "old-list")
-        self.assertEqual((saved["name"], saved["color"], saved["hidden"]), ("Saved", 3, 0))
+        self.assertEqual((saved["name"], saved["color"], saved["hidden"], saved["favorite"]), ("Saved", 3, 0, 0))
         upgraded.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
         linked = upgraded.upsert_remote_list("ms", "work", "Work")
         upgraded.set_list_hidden(linked, True)
+        upgraded.set_list_favorite(linked, True)
         reopened = Store(legacy)
         self.assertEqual(reopened.upsert_remote_list("ms", "work", "Renamed"), linked)
         self.assertEqual(reopened.lists("ms")[0]["hidden"], 1)
+        self.assertEqual(reopened.lists("ms")[0]["favorite"], 1)
 
     def test_existing_cached_repeats_are_restored_on_upgrade(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")

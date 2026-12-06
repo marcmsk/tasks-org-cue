@@ -52,6 +52,7 @@ class Store:
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT REFERENCES accounts(id),
                     color INTEGER NOT NULL DEFAULT 0, remote_id TEXT, migration_key TEXT UNIQUE,
                     hidden INTEGER NOT NULL DEFAULT 0,
+                    favorite INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(account_id, remote_id)
                 );
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -87,8 +88,10 @@ class Store:
             db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
             if "recurrence" not in columns and "raw" in columns:
                 self.restore_cached_repeats(db)
-            if not any(row["name"] == "hidden" for row in db.execute("PRAGMA table_info(lists)")):
-                db.execute("ALTER TABLE lists ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+            list_columns = {row["name"] for row in db.execute("PRAGMA table_info(lists)")}
+            for name in ("hidden", "favorite"):
+                if name not in list_columns:
+                    db.execute(f"ALTER TABLE lists ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def restore_cached_repeats(db):
@@ -181,6 +184,10 @@ class Store:
     def set_list_hidden(self, list_id, hidden):
         with self.db() as db:
             db.execute("UPDATE lists SET hidden=? WHERE id=?", (int(hidden), list_id))
+
+    def set_list_favorite(self, list_id, favorite):
+        with self.db() as db:
+            db.execute("UPDATE lists SET favorite=? WHERE id=?", (int(favorite), list_id))
 
     def upsert_remote_list(self, account_id, href, name):
         with self.db() as db:

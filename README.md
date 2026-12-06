@@ -87,7 +87,13 @@ Right-click a sidebar list or use its gear menu to change its color. Today and
 Upcoming show that list's name and color next to each task. Use the eye button
 to hide a list from the sidebar and combined views. **Menu → Show Hidden Lists**
 reveals hidden lists so you can open or restore them individually.
-To create a list, hover over its account heading and click **+**.
+Use the search field above the tasks to filter the current view by title or
+notes. Choose **All Tasks** to search across lists. Press **Ctrl+F** to focus
+the field.
+
+Star a list to move it to **Favorites**. Hover over an account heading to
+reveal its sign-in name, the **+** button, and the arrow for collapsing its
+lists.
 
 ### Optional direct Microsoft sign-in for distributors
 
