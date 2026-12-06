@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
@@ -10,7 +11,7 @@ from cue import online_accounts
 from cue.providers import CalDAV, Microsoft, ResponseError, SyncError, graph_checklist, graph_fields, graph_task
 from cue.providers import parse_ical, render_ical
 from cue.store import Store
-from cue.sync import make_provider, sync_account, sync_list, verify_migration
+from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
 
 
 ICS = """BEGIN:VCALENDAR
@@ -192,7 +193,7 @@ class StoreTest(unittest.TestCase):
                 self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
             progress_reports.append((message, [item["title"] for item in self.store.tasks()]))
 
-        def tasks(remote_id):
+        def tasks(remote_id, **_options):
             self.assertCountEqual([item["name"] for item in self.store.lists("ms")], ["Tasks", "Personal", "Work"])
             if remote_id == "tasks":
                 raise SyncError("Try syncing Tasks again later.")
@@ -209,6 +210,101 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(progress_reports[0], ("Finding task lists…", []))
         self.assertEqual(progress_reports[-2], ("Syncing 3 of 3 · Work", ["Buy coffee"]))
         self.assertEqual(progress_reports[-1], (None, ["Buy coffee"]))
+
+    def test_microsoft_sync_keeps_tasks_and_resumes_checklists_after_throttling(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "test@example.test")
+        account = self.store.accounts()[0]
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        root = "me/todo/lists/work/tasks"
+        graph_rows = [{"id": identifier, "title": name, "lastModifiedDateTime": "version"}
+                      for identifier, name in [("a", "First task"), ("b", "Second task")]]
+        step = graph_checklist("b", {"id": "cached", "displayName": "Previously downloaded"})
+        self.store.reconcile(list_id, [graph_task(graph_rows[1]), step])
+        provider = Microsoft(None, None, None, access_token="fixture")
+        now = time()
+
+        def primed_api(method, path):
+            self.assertEqual(method, "GET")
+            if path == root + "?$expand=checklistItems":
+                return {"value": graph_rows}
+            self.assertEqual({row["title"] for row in self.store.tasks()},
+                             {"First task", "Second task", "Previously downloaded"})
+            if path == root + "/a/checklistItems":
+                return {"value": [{"id": "first", "displayName": "Keep this step"}]}
+            self.assertEqual(path, root + "/b/checklistItems")
+            raise ResponseError(429, {"Retry-After": "3600"})
+
+        with patch("cue.sync.time", return_value=now), patch.object(provider, "api", side_effect=primed_api):
+            _, status = sync_account(self.store, account, provider=provider, remote_lists=[("work", "Work")])
+        self.assertIn("Cue will retry sync", status)
+        self.assertEqual(sync_retry_at(self.store, account), now + 3600)
+        self.assertCountEqual([row["title"] for row in self.store.tasks()],
+                              ["First task", "Second task", "Keep this step", "Previously downloaded"])
+
+        reopened = Store(self.store.path)
+        with patch("cue.sync.time", return_value=now + 3599), patch("cue.sync.make_provider") as create:
+            _, status = sync_account(reopened, account)
+            self.assertIn("Cue will retry sync", status)
+            create.assert_not_called()
+
+        def resumed_api(method, path):
+            self.assertEqual(method, "GET")
+            if path == root + "?$expand=checklistItems":
+                return {"value": graph_rows}
+            self.assertEqual(path, root + "/b/checklistItems")
+            return {"value": [{"id": "latest", "displayName": "New second step"}]}
+
+        with patch("cue.sync.time", return_value=now + 3600), patch.object(provider, "api", side_effect=resumed_api) as api:
+            _, status = sync_account(reopened, account, provider=provider, remote_lists=[("work", "Work")])
+        self.assertEqual(status, "Up to date")
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(sync_retry_at(reopened, account), 0)
+        self.assertCountEqual([row["title"] for row in reopened.tasks()],
+                              ["First task", "Second task", "Keep this step", "New second step"])
+
+    def test_microsoft_connection_keeps_rate_limit_when_readded(self):
+        self.store.add_account("old", "microsoft", "Microsoft To Do", "goa:old", "test@example.test")
+        original = self.store.accounts()[0]
+        provider = Mock(lists=Mock(side_effect=ResponseError(429, {"retry-after": "240"})))
+        now = time()
+        with patch("cue.sync.time", return_value=now):
+            self.assertIsNone(check_microsoft_access(self.store, original, provider))
+            self.store.remove_account("old", keep_local=False)
+            self.store.add_account("new", "microsoft", "Microsoft To Do", "goa:new", "Test@example.test")
+            reconnected = self.store.accounts()[0]
+            self.assertIsNone(check_microsoft_access(self.store, reconnected, provider))
+        self.assertEqual(sync_retry_at(self.store, reconnected), now + 240)
+        provider.lists.assert_called_once()
+
+    def test_microsoft_preview_keeps_completed_task_pages_after_throttling(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        account = self.store.accounts()[0]
+        provider = Microsoft(None, None, None, access_token="fixture")
+        with patch.object(provider, "api", side_effect=[
+            {"value": [{"id": "first", "title": "First page task"}], "@odata.nextLink": "page-two"},
+            ResponseError(429, {"Retry-After": "60"}),
+        ]):
+            _, status = sync_account(self.store, account, provider=provider, remote_lists=[("work", "Work")])
+        self.assertIn("Cue will retry sync", status)
+        self.assertEqual([row["title"] for row in self.store.tasks()], ["First page task"])
+
+    def test_microsoft_rate_limit_stops_writes_and_backs_off(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        account = self.store.accounts()[0]
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        self.store.add_task(list_id, "First queued task")
+        self.store.add_task(list_id, "Second queued task")
+        provider = Microsoft(None, None, None, access_token="fixture")
+        now = time()
+        for offset, next_retry in [(0, 60), (60, 180)]:
+            with patch("cue.sync.time", return_value=now + offset), patch.object(provider, "api", side_effect=[
+                {"value": []}, ResponseError(429, {}),
+            ]) as api:
+                sync_account(self.store, account, provider=provider, remote_lists=[("work", "Work")])
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(sync_retry_at(self.store, account), now + next_retry)
+        self.assertEqual(len(self.store.pending(list_id)), 2)
+        self.assertTrue(all(not row["sync_error"] for row in self.store.pending(list_id)))
 
     def test_remote_branch_removes_children_before_parent(self):
         self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")

@@ -582,16 +582,23 @@ class Microsoft:
 
     def tasks(self, list_id, *, cached_checklists=None, publish=None):
         base = f"me/todo/lists/{quote(list_id, safe='')}/tasks"
-        if self.expand_checklist:
-            try:
-                tasks = list(self.pages(base + "?$expand=checklistItems"))
-            except ResponseError as error:
-                if error.status not in (400, 501):
-                    raise
-                self.expand_checklist = False
-                tasks = list(self.pages(base))
-        else:
-            tasks = list(self.pages(base))
+        tasks = []
+        try:
+            if self.expand_checklist:
+                try:
+                    tasks.extend(self.pages(base + "?$expand=checklistItems"))
+                except ResponseError as error:
+                    if error.status not in (400, 501):
+                        raise
+                    self.expand_checklist = False
+                    tasks.clear()
+            if not self.expand_checklist:
+                tasks.extend(self.pages(base))
+        except SyncError:
+            if publish and tasks:
+                publish([graph_task(item) for item in tasks], {})
+            raise
+
         result = []
         remaining = []
         versions = {}

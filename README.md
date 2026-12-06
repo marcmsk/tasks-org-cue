@@ -3,6 +3,20 @@
 Cue is an independent, native GNOME task client. It uses GTK 4 and libadwaita
 through PyGObject, SQLite for offline storage, and the desktop keyring for credentials.
 
+## Screenshots
+
+### Today in dark mode
+
+![Cue's Today view with a sidebar calendar, overdue tasks, and colored priority and list labels.](docs/screenshots/cue-today-dark.png)
+
+### Upcoming in light mode
+
+![Cue's Upcoming view grouping tasks by due date across personal, work, and home lists.](docs/screenshots/cue-upcoming-light.png)
+
+### Task details and subtasks
+
+![Cue's task editor beside the Personal list, showing a reminder time, priority, subtasks, and notes.](docs/screenshots/cue-task-details-dark.png)
+
 ## Run on GNOME
 
 On Fedora, the runtime packages are `gtk4`, `libadwaita`, `python3-gobject`,
@@ -57,6 +71,8 @@ Emblems** to see a badge for uncleared GNOME notifications.
 Accounts shows which list is syncing. Use an account's **Remove from Cue**
 button to disconnect it locally. Choose **Keep Local Copy** to keep its
 downloaded tasks and unsynced changes under **On This Device**.
+If Microsoft rate-limits a sync, Accounts shows the retry time. Cue keeps
+downloaded tasks and retries while the app is running.
 
 Right-click a sidebar list or use its gear menu to change its color. Today and
 Upcoming show that list's name and color next to each task. Use the eye button
