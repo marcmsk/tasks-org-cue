@@ -5,7 +5,9 @@ import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
+from time import time
 from uuid import UUID
 
 import gi
@@ -18,7 +20,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from . import APP_ID, VERSION, online_accounts
 from .providers import CalDAV, Microsoft, SyncError, microsoft_sign_in
 from .store import LIST_COLORS, Store, new_id
-from .sync import clear_secret, make_provider, save_secret, sync_account, sync_accounts, verify_migration
+from .sync import check_microsoft_access, clear_secret, make_provider, save_secret
+from .sync import sync_account, sync_accounts, sync_retry_at, verify_migration
 from .window import CSS, Window, box, icon_button, label, margins, scrolled
 
 
@@ -56,6 +59,7 @@ class Application(Adw.Application):
         self.queued_jobs = deque()
         self.sign_in_cancelled = None
         self.sync_source = 0
+        self.retry_source = 0
         self.sync_messages = {}
         self.account_group = None
         self.account_rows = {}
@@ -298,6 +302,7 @@ class Application(Adw.Application):
                 result, error = None, "The operation could not be completed. Check the system keyring and connection."
             if not self.stopping:
                 finished(result, error)
+                self.schedule_sync_retry()
                 self.tick()
                 if self.window:
                     self.window.refresh()
@@ -320,6 +325,23 @@ class Application(Adw.Application):
             self.sync()
         return GLib.SOURCE_REMOVE
 
+    def schedule_sync_retry(self):
+        if self.retry_source:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = 0
+        deadlines = [sync_retry_at(self.store, account) for account in self.store.accounts()]
+        if deadline := min((stamp for stamp in deadlines if stamp), default=0):
+            delay = min(3600, max(1, ceil(deadline - time())))
+            self.retry_source = GLib.timeout_add_seconds(delay, self.retry_sync)
+
+    def retry_sync(self):
+        self.retry_source = 0
+        if self.busy:
+            self.schedule_sync(5)
+        else:
+            self.sync()
+        return GLib.SOURCE_REMOVE
+
     def sync(self, manual=False):
         self.initialize()
         if not self.store.accounts():
@@ -335,7 +357,8 @@ class Application(Adw.Application):
             if manual:
                 accounts = self.store.accounts()
                 issues = sum(account["message"] != "Up to date" for account in accounts)
-                self.notify(error or ("Sync finished with issues. See Accounts." if issues else "Accounts are up to date"))
+                waiting = next((account["message"] for account in accounts if sync_retry_at(self.store, account)), None)
+                self.notify(error or waiting or ("Sync finished with issues. See Accounts." if issues else "Accounts are up to date"))
 
         self.run_job(lambda: sync_accounts(self.store, progress=self.post_sync_progress), done)
         return GLib.SOURCE_CONTINUE
@@ -804,21 +827,22 @@ class Application(Adw.Application):
         progress.connect("closed", lambda *_: cancel.set())
 
         def link():
+            linked = next((item for item in self.store.accounts()
+                           if item["kind"] == "microsoft" and item["endpoint"] == endpoint), None)
+            candidate = linked or dict(id=new_id(), kind="microsoft", name="Microsoft To Do", endpoint=endpoint,
+                                       username=username)
             provider = online_accounts.microsoft_provider(identifier)
             try:
-                remote_lists = provider.lists()
+                remote_lists = check_microsoft_access(self.store, candidate, provider)
             except SyncError as error:
                 if getattr(error, "status", None) == 403:
                     raise SyncError("Microsoft didn’t grant access to To Do through this GNOME online account.") from None
                 raise
             if cancel.is_set():
                 raise SyncError("Sign-in was cancelled.")
-            linked = next((item for item in self.store.accounts()
-                           if item["kind"] == "microsoft" and item["endpoint"] == endpoint), None)
             if linked is None:
-                linked = {"id": new_id(), "name": "Microsoft To Do", "endpoint": endpoint}
-                self.store.add_account(linked["id"], "microsoft", linked["name"], endpoint, username)
-            return linked, provider, remote_lists
+                self.store.add_account(candidate["id"], "microsoft", candidate["name"], endpoint, username)
+            return candidate, provider, remote_lists
 
         def done(result, error):
             if error:
@@ -839,6 +863,7 @@ class Application(Adw.Application):
             return
         account_id = existing["id"] if existing else new_id()
         name = existing["name"] if existing else "Microsoft To Do"
+        account = existing or dict(id=account_id, kind="microsoft", name=name, endpoint=client_id, username="")
         progress = Adw.AlertDialog(heading="Sign In with Microsoft",
                                    body="Continue in your browser. Cue will load your tasks when you return.")
         progress.add_response("cancel", "Cancel")
@@ -866,13 +891,13 @@ class Application(Adw.Application):
                 raise SyncError("Microsoft did not grant the access Cue needs to sync tasks.")
             provider = Microsoft(client_id, refresh, lambda token: save_secret(account_id, name, token),
                                  access_token=access)
-            remote_lists = provider.lists()
+            remote_lists = check_microsoft_access(self.store, account, provider)
             if cancel.is_set():
                 raise SyncError("Sign-in was cancelled.")
             save_secret(account_id, name, refresh)
             if not existing:
                 self.store.add_account(account_id, "microsoft", name, client_id, "")
-            return {"id": account_id, "name": name}, provider, remote_lists
+            return account, provider, remote_lists
 
         def signed_in(result, error):
             self.sign_in_cancelled = None
@@ -894,7 +919,8 @@ class Application(Adw.Application):
         started_in = self.window.scope if self.window else None
         if self.window:
             self.window.present()
-        self.notify("Signed in. Loading your Microsoft To Do lists…")
+        if remote_lists is not None:
+            self.notify("Signed in. Loading your Microsoft To Do lists…")
 
         def load():
             return sync_account(self.store, account, provider=provider, remote_lists=remote_lists,

@@ -1,4 +1,8 @@
 import logging
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
+from time import time
 
 import gi
 
@@ -7,11 +11,61 @@ from gi.repository import Secret
 
 from . import APP_ID
 from . import online_accounts
-from .providers import CalDAV, Microsoft, SyncError
+from .providers import CalDAV, Microsoft, ResponseError, SyncError
 
 
 SCHEMA = Secret.Schema.new(APP_ID + ".Account", Secret.SchemaFlags.NONE,
                            {"account": Secret.SchemaAttributeType.STRING})
+CHECKLIST_CACHE_SECONDS = 30 * 60
+
+
+def retry_key(account):
+    endpoint = account.get("endpoint", account["id"])
+    username = account.get("username", "").strip().casefold()
+    identity = (username or endpoint) if account["kind"] == "microsoft" else f"{endpoint}\0{username}"
+    return f"sync-retry:{account['kind']}:{sha256(identity.encode()).hexdigest()}"
+
+
+def sync_retry_at(store, account):
+    return store.setting(retry_key(account), {}).get("until", 0)
+
+
+def retry_message(account, until):
+    service = "Microsoft To Do" if account["kind"] == "microsoft" else "The server"
+    retry = datetime.fromtimestamp(until)
+    when = retry.strftime("%H:%M" if retry.date() == datetime.now().date() else "%d %b at %H:%M")
+    return f"{service} is limiting requests. Cue will retry sync after {when}."
+
+
+def defer_sync(store, account, error, *, started=None):
+    key = retry_key(account)
+    previous = store.setting(key, {})
+    attempts = min(previous.get("attempts", 0), 4)
+    now = time()
+    header = error.headers.get("Retry-After") or error.headers.get("retry-after")
+    try:
+        until = now + min(int(header), 2**31 - 1)
+    except (TypeError, ValueError):
+        try:
+            until = parsedate_to_datetime(header).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            until = now + 60 * 2**attempts
+    until = max(until, now + 1)
+    store.set_setting(key, {"until": until, "attempts": attempts + 1,
+                            "started": previous.get("started", started if started is not None else now)})
+    return retry_message(account, until)
+
+
+def check_microsoft_access(store, account, provider):
+    if sync_retry_at(store, account) > time():
+        return None
+    try:
+        return provider.lists()
+    except ResponseError as error:
+        if error.status != 429:
+            raise
+        defer_sync(store, account, error)
+        return None
 
 
 def save_secret(account_id, label, value):
@@ -41,10 +95,28 @@ def make_provider(account):
     return CalDAV(account["endpoint"], account["username"], credential)
 
 
-def sync_list(store, list_id, remote_list, provider):
-    existing = provider.tasks(remote_list)
+def sync_list(store, list_id, remote_list, provider, *, preview=None, started=None):
+    if isinstance(provider, Microsoft):
+        before = store.pending(list_id)
+        since = time() - CHECKLIST_CACHE_SECONDS
+        cached = store.cached_checklists(list_id, min(since, started) if started is not None else since)
+        for task in before:
+            cached.pop(task["parent_uid"], None)
+
+        def publish(tasks, checked_parents):
+            nonlocal preview
+            store.reconcile(list_id, tasks, complete=False, checked_parents=checked_parents)
+            if preview:
+                preview()
+                preview = None
+
+        existing = provider.tasks(remote_list, cached_checklists=cached, publish=publish)
+        revisions = {task["id"]: task["revision"] for task in before}
+        pending = [task for task in store.pending(list_id) if revisions.get(task["id"]) == task["revision"]]
+    else:
+        existing = provider.tasks(remote_list)
+        pending = store.pending(list_id)
     index = {item["remote_id"]: item for item in existing}
-    pending = store.pending(list_id)
     problems = []
     for task in pending:
         if task["sync_error"] and task["sync_error"].startswith("Check Microsoft To Do"):
@@ -61,6 +133,8 @@ def sync_list(store, list_id, remote_list, provider):
                 task["parent_uid"] = server_parent["relation_uid"]
             result = provider.write(remote_list, task, index.get(task["remote_id"]))
         except SyncError as error:
+            if getattr(error, "status", None) == 429:
+                raise
             message = str(error)
             if (isinstance(provider, Microsoft) and not task["remote_id"]
                     and not task["deleted"] and getattr(error, "status", 500) >= 500
@@ -82,10 +156,20 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
     account_id = account["id"]
     discovered = []
     problems = []
+    throttled = None
 
     def report(message, refresh=False):
         if progress:
             progress(account_id, message, refresh)
+
+    retry = store.setting(retry_key(account), {})
+    deadline = retry.get("until", 0)
+    started = retry.get("started", time())
+    if deadline > time():
+        message = retry_message(account, deadline)
+        store.account_message(account_id, message)
+        report(None)
+        return [item["id"] for item in store.lists(account_id)], message
 
     try:
         report("Finding task lists…")
@@ -96,7 +180,9 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         discovered = [(store.upsert_remote_list(account_id, remote_id, name), remote_id, name)
                       for remote_id, name in remote_lists]
     except SyncError as error:
-        if (account.get("endpoint", "").startswith(online_accounts.ACCOUNT_PREFIX)
+        if getattr(error, "status", None) == 429:
+            throttled = error
+        elif (account.get("endpoint", "").startswith(online_accounts.ACCOUNT_PREFIX)
                 and getattr(error, "status", None) == 403):
             problems.append("Microsoft didn’t grant access to To Do through this GNOME online account.")
         else:
@@ -107,15 +193,24 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
     for position, (list_id, remote_id, name) in enumerate(discovered, start=1):
         report(f"Syncing {position} of {len(discovered)} · {name}", refresh=True)
         try:
-            problems.extend(sync_list(store, list_id, remote_id, provider))
+            problems.extend(sync_list(store, list_id, remote_id, provider, started=started, preview=lambda: report(
+                f"Syncing subtasks for {name}…", refresh=True)))
         except SyncError as error:
+            if getattr(error, "status", None) == 429:
+                throttled = error
+                break
             problems.append(str(error))
-            if getattr(error, "status", None) in (401, 429):
+            if getattr(error, "status", None) == 401:
                 break
         except Exception:
             logging.exception("Could not sync a task list")
             problems.append("Sync was interrupted. Existing tasks were kept.")
-    message = problems[0] if problems else "Up to date"
+    if throttled:
+        message = defer_sync(store, account, throttled, started=started)
+    else:
+        if deadline:
+            store.set_setting(retry_key(account), {})
+        message = problems[0] if problems else "Up to date"
     try:
         store.account_message(account_id, message)
     finally:
