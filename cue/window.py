@@ -231,6 +231,9 @@ class Window(Adw.ApplicationWindow):
                               menu_model=app.main_menu())
         menu.add_css_class("flat")
         header.pack_end(menu)
+        self.sync_indicator = Gtk.Spinner(valign=Gtk.Align.CENTER, tooltip_text="Syncing tasks…")
+        header.pack_end(self.sync_indicator)
+        self.update_sync_indicator()
 
         self.left = Adw.OverlaySplitView(min_sidebar_width=245, max_sidebar_width=290,
                                          sidebar_width_fraction=0.25, enable_show_gesture=True)
@@ -302,6 +305,11 @@ class Window(Adw.ApplicationWindow):
         else:
             self.remove_css_class("cue-dark")
         self.calendar.queue_draw()
+
+    def update_sync_indicator(self):
+        active = self.app.sync_cancelled is not None and self.store.setting("show-sync-indicator", True)
+        self.sync_indicator.set_spinning(active)
+        self.sync_indicator.set_visible(active)
 
     def sidebar_size_changed(self, split, _prop):
         split.set_show_sidebar(not split.get_collapsed())

@@ -73,9 +73,10 @@ Emblems** to see a badge for uncleared GNOME notifications.
   Work or school accounts can be subject to their organization's consent policy.
   GNOME manages the credentials for this connection.
 
-**Menu → Sync Status…** shows live list progress, the last result, and any
-scheduled retry. **Stop Sync** lets the current request finish and pauses
+**Menu → Sync Status…** shows live list progress, the last result, and when
+Cue will sync next. **Stop Sync** lets the current request finish and pauses
 automatic sync until you choose **Sync Now** or restart Cue.
+Turn **Show Sync Indicator** on or off under **Preferences → Appearance**.
 
 Use an account's **Remove from Cue**
 button to disconnect it locally. Choose **Keep Local Copy** to keep its

@@ -25,6 +25,8 @@ class SyncStatusDialog(Adw.Dialog):
         status.append(heading)
         self.description = label("", "dim-label", wrap=True)
         status.append(self.description)
+        self.next_sync = label("", "dim-label", wrap=True)
+        status.append(self.next_sync)
         self.progress = Gtk.ProgressBar(show_text=True)
         status.append(self.progress)
         content.append(status)
@@ -78,6 +80,12 @@ class SyncStatusDialog(Adw.Dialog):
                 description += "\nLast attempt on " + ended.strftime("%d %b %Y at %H:%M")
         self.heading.set_text(heading)
         self.description.set_text(description)
+        next_sync = app.next_sync_at(accounts.values())
+        schedule = "Automatic sync is paused." if app.sync_paused and accounts else ""
+        if next_sync is not None:
+            schedule = datetime.fromtimestamp(next_sync).strftime("Next sync on %d %b %Y at %H:%M:%S")
+        self.next_sync.set_text(schedule)
+        self.next_sync.set_visible(bool(schedule))
 
         for account_id in self.rows.keys() - accounts.keys():
             self.accounts.remove(self.rows.pop(account_id))
