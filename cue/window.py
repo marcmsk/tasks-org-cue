@@ -219,6 +219,7 @@ class Window(Adw.ApplicationWindow):
         self.children = {}
         self.categories = {}
         self.collapsed_groups = set(self.store.setting("collapsed-list-groups", []))
+        self.completed_collapsed = self.store.setting("completed-collapsed", False)
         self.subtask_rows = None
         self.day_stamp = date.today()
         self.connect("close-request", self.close_window)
@@ -561,37 +562,38 @@ class Window(Adw.ApplicationWindow):
                 if not task["completed"] and task["due"] and task["due"] > today:
                     index.setdefault(task["due"], []).append(task)
             groups = [(short_date(due), items) for due, items in index.items()]
-        elif self.scope == "date":
-            name = self.day.strftime("%A, %d %B")
-            groups = [("", [t for t in tasks if t["due"] == self.day.isoformat()])]
         elif self.scope == "reminders":
             active = {item["id"] for item in self.store.active_reminders()}
             name, groups = "Reminders", [("", [t for t in tasks if t["id"] in active])]
-        elif isinstance(self.scope, tuple):
-            account_id, name = self.scope
-            tagged = self.categories.get(account_id, {}).get(name, set())
-            groups = [("", [task for task in tasks if task["id"] in tagged])]
         else:
-            name = current_list["name"] if current_list else "All Tasks"
-            current = [t for t in tasks if (needle or not t["parent_id"]) and
-                       (self.scope == "all" or t["list_id"] == self.scope)]
+            if self.scope == "date":
+                name = self.day.strftime("%A, %d %B")
+                day = self.day.isoformat()
+                current = [task for task in tasks if task["due"] == day]
+            elif isinstance(self.scope, tuple):
+                account_id, name = self.scope
+                tagged = self.categories.get(account_id, {}).get(name, set())
+                current = [task for task in tasks if task["id"] in tagged]
+            else:
+                name = current_list["name"] if current_list else "All Tasks"
+                current = [t for t in tasks if (needle or not t["parent_id"]) and
+                           (self.scope == "all" or t["list_id"] == self.scope)]
             groups = [("", [t for t in current if not t["completed"]]),
                       ("Completed", [t for t in current if t["completed"]])]
         self.title.set_label(name)
         for heading, items in groups:
             if not items:
                 continue
-            if heading:
-                self.task_groups.append(label(heading, "heading"))
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
             rows.add_css_class("boxed-list")
-            rows.connect("row-activated", lambda _, row: self.open_task(row.task_id))
+            rows.connect("row-activated", self.toggle_task_details)
+            if heading == "Completed":
+                self.task_groups.append(self.completed_heading(rows, items, show_list_badge))
+            else:
+                if heading:
+                    self.task_groups.append(label(heading, "heading"))
+                self.populate_task_rows(rows, items, show_list_badge)
             self.task_groups.append(rows)
-            for task in items:
-                row = self.task_row(task, show_list_badge=show_list_badge)
-                rows.append(row)
-                if task["id"] == self.task_id and self.right.get_show_sidebar():
-                    row.add_css_class("cue-task-selected")
         if not any(items for _, items in groups):
             syncing = self.app.sync_messages.get(current_list["account_id"]) if current_list and not needle else None
             if syncing:
@@ -602,6 +604,41 @@ class Window(Adw.ApplicationWindow):
                                       description="" if needle else "Use the field below to add a task.")
             page.add_css_class("compact")
             self.task_groups.append(page)
+
+    def populate_task_rows(self, rows, tasks, show_list_badge):
+        for task in tasks:
+            row = self.task_row(task, show_list_badge=show_list_badge)
+            rows.append(row)
+            if task["id"] == self.task_id and self.right.get_show_sidebar():
+                row.add_css_class("cue-task-selected")
+
+    def completed_heading(self, rows, tasks, show_list_badge):
+        content = box(spacing=8)
+        content.append(label("Completed", "heading", hexpand=True))
+        content.append(label(str(len(tasks)), "caption", "dim-label"))
+        arrow = Gtk.Image()
+        content.append(arrow)
+        button = Gtk.Button(child=content)
+        button.add_css_class("flat")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed ({len(tasks)})"])
+
+        def update():
+            expanded = not self.completed_collapsed
+            if expanded and rows.get_first_child() is None:
+                self.populate_task_rows(rows, tasks, show_list_badge)
+            rows.set_visible(expanded)
+            arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+            button.set_tooltip_text("Collapse Completed Tasks" if expanded else "Expand Completed Tasks")
+            button.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+
+        def toggle(_button):
+            self.completed_collapsed = not self.completed_collapsed
+            self.store.set_setting("completed-collapsed", self.completed_collapsed)
+            update()
+
+        button.connect("clicked", toggle)
+        update()
+        return button
 
     def task_row(self, task, *, nested=False, show_list_badge=False):
         row = Gtk.ListBoxRow()
@@ -689,6 +726,12 @@ class Window(Adw.ApplicationWindow):
         self.right.set_show_sidebar(True)
         self.render_tasks()
 
+    def toggle_task_details(self, _list, row):
+        if self.task_id == row.task_id and self.right.get_show_sidebar():
+            self.close_details()
+        else:
+            self.open_task(row.task_id)
+
     def close_details(self, *_):
         self.right.set_show_sidebar(False)
         self.task_id = None
@@ -709,7 +752,7 @@ class Window(Adw.ApplicationWindow):
         group.append(label("Subtasks", "heading"))
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
-        rows.connect("row-activated", lambda _, row: self.open_task(row.task_id))
+        rows.connect("row-activated", self.toggle_task_details)
         group.append(rows)
         self.subtask_rows = rows
         self.render_subtasks()

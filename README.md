@@ -97,6 +97,9 @@ Star a list to move it to **Favorites**. Hover over an account heading to
 reveal its sign-in name, the **+** button, and the arrow for collapsing its
 lists.
 
+Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
+whether the section is collapsed.
+
 ### Optional direct Microsoft sign-in for distributors
 
 To ship browser sign-in under Cue's own name, register the build once with
