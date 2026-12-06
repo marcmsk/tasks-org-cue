@@ -2,12 +2,15 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .providers import SyncError, caldav_repeat_start, parse_ical
+from .recurrence import REPEAT_CHOICES, RepeatError, graph_repeat_rule, next_occurrence, repeat_due, shift_reminder
 
-FIELDS = ("title", "notes", "due", "reminder", "priority", "completed")
+
+FIELDS = ("title", "notes", "due", "reminder", "priority", "completed", "recurrence")
 RELATIONS = ("relation_uid", "parent_uid")
 LIST_COLORS = ("Blue", "Green", "Purple", "Orange", "Light Blue", "Red", "Teal", "Gray")
 TASK_BRANCH = """WITH RECURSIVE branch(id) AS (
@@ -61,6 +64,7 @@ class Store:
                     revision INTEGER NOT NULL DEFAULT 0, sync_error TEXT, migration_key TEXT UNIQUE,
                     parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, relation_uid TEXT, parent_uid TEXT,
                     checklist_version TEXT, checklist_checked_at REAL,
+                    recurrence TEXT,
                     UNIQUE(list_id, remote_id)
                 );
                 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due);
@@ -76,12 +80,32 @@ class Store:
                 ("parent_uid", "TEXT"),
                 ("checklist_version", "TEXT"),
                 ("checklist_checked_at", "REAL"),
+                ("recurrence", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
+            if "recurrence" not in columns and "raw" in columns:
+                self.restore_cached_repeats(db)
             if not any(row["name"] == "hidden" for row in db.execute("PRAGMA table_info(lists)")):
                 db.execute("ALTER TABLE lists ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+
+    @staticmethod
+    def restore_cached_repeats(db):
+        rows = db.execute("""SELECT tasks.id, tasks.raw, tasks.due, accounts.kind FROM tasks
+            JOIN lists ON lists.id=tasks.list_id JOIN accounts ON accounts.id=lists.account_id
+            WHERE tasks.raw IS NOT NULL""").fetchall()
+        for task in rows:
+            try:
+                if task["kind"] == "microsoft":
+                    raw = json.loads(task["raw"])
+                    rule = graph_repeat_rule(raw.get("recurrence"), task["due"]) if isinstance(raw, dict) else None
+                else:
+                    rule = parse_ical(task["raw"], "", "")["recurrence"]
+            except (SyncError, TypeError, ValueError):
+                continue
+            if rule:
+                db.execute("UPDATE tasks SET recurrence=? WHERE id=?", (rule, task["id"]))
 
     @contextmanager
     def db(self):
@@ -203,13 +227,33 @@ class Store:
         if set(changes) - set(FIELDS):
             raise ValueError("Unknown task field")
         with self.db() as db:
-            current = db.execute("SELECT * FROM tasks WHERE id=? AND deleted=0",
-                                 (task_id,)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("""SELECT tasks.*, accounts.kind AS account_kind FROM tasks
+                JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
+                WHERE tasks.id=? AND tasks.deleted=0""", (task_id,)).fetchone()
             if not current:
                 return
             updates = {key: value for key, value in changes.items() if current[key] != value}
             if not updates:
                 return
+            rule = updates.get("recurrence", current["recurrence"])
+            due = updates.get("due", current["due"])
+            caldav = current["account_kind"] in ("caldav", "tasksorg")
+            if "recurrence" in updates and rule not in dict(REPEAT_CHOICES):
+                raise RepeatError("Choose a supported repeat pattern.")
+            if caldav and ("recurrence" in updates or rule and "due" in updates):
+                caldav_repeat_start(current["raw"], due)
+            if rule and ("recurrence" in updates or "due" in updates):
+                due = repeat_due(rule, due)
+                updates["due"] = due
+            if updates.get("completed") and rule and current["account_kind"] != "microsoft":
+                start = caldav_repeat_start(current["raw"], due) if caldav else None
+                next_due, next_rule = next_occurrence(rule, due, start)
+                updates["recurrence"] = next_rule
+                if next_due:
+                    days = (date.fromisoformat(next_due) - date.fromisoformat(due)).days
+                    reminder = updates.get("reminder", current["reminder"])
+                    updates.update(completed=0, due=next_due, reminder=shift_reminder(reminder, days))
             if "completed" in updates:
                 updates["completed_at"] = utc_now() if updates["completed"] else None
             if "reminder" in updates or "completed" in updates:
@@ -288,14 +332,14 @@ class Store:
                 if prior and prior["dirty"]:
                     continue
                 if prior and all(prior[field] == remote.get(field)
-                                 for field in ("remote_version", "raw", *RELATIONS)):
+                                 for field in ("remote_version", "raw", "completed_at", *RELATIONS, *FIELDS)):
                     continue
-                values = [remote[field] for field in FIELDS]
+                values = [remote.get(field) for field in FIELDS]
                 relations = [remote.get(field) for field in RELATIONS]
                 if prior:
                     same_reminder = prior["reminder"] == remote["reminder"] and not remote["completed"]
                     db.execute("""UPDATE tasks SET title=?,notes=?,due=?,reminder=?,priority=?,
-                        completed=?,completed_at=?,remote_version=?,raw=?,notified_for=?,snoozed_until=?,
+                        completed=?,recurrence=?,completed_at=?,remote_version=?,raw=?,notified_for=?,snoozed_until=?,
                         relation_uid=?,parent_uid=?
                         WHERE id=? AND dirty=0""",
                                (*values, remote.get("completed_at"), remote["remote_version"], remote["raw"],
@@ -303,8 +347,8 @@ class Store:
                                 prior["snoozed_until"] if same_reminder else None, *relations, prior["id"]))
                 else:
                     db.execute("""INSERT INTO tasks(id,list_id,title,notes,due,reminder,priority,completed,
-                        completed_at,remote_id,remote_version,raw,relation_uid,parent_uid)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        recurrence,completed_at,remote_id,remote_version,raw,relation_uid,parent_uid)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                (new_id(), list_id, *values, remote.get("completed_at"),
                                 remote["remote_id"], remote["remote_version"], remote["raw"], *relations))
             db.executemany("DELETE FROM tasks WHERE id=? AND dirty=0",

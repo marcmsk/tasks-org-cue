@@ -20,7 +20,7 @@ through PyGObject, SQLite for offline storage, and the desktop keyring for crede
 ## Run on GNOME
 
 On Fedora, the runtime packages are `gtk4`, `libadwaita`, `python3-gobject`,
-`python3-cairo` and `libsecret`. Cue uses GTK 4.16 or newer and libadwaita 1.5 or
+`python3-cairo`, `python3-dateutil` and `libsecret`. Cue uses GTK 4.16 or newer and libadwaita 1.5 or
 newer.
 
 ```sh
@@ -49,6 +49,11 @@ hour and minute, or type the time directly. Use **Add a subtask…** to create a
 subtask. You can check it off under its parent or open it to edit it.
 Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
 as single-level checklist items with a title and completion state.
+
+Use **Repeat** below the due date to set daily, weekday, weekly, monthly, or
+yearly repeats. The repeat icon marks the series in task lists. Local and
+CalDAV tasks advance to the next date when completed. Microsoft To Do advances
+its series when the completion syncs.
 
 Pin Cue in Dash to Dock and enable notification counters under **Show Icons
 Emblems** to see a badge for uncleared GNOME notifications.

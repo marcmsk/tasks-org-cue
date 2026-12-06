@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from time import time
@@ -11,6 +12,7 @@ from xml.etree import ElementTree as ET
 from cue import online_accounts
 from cue.providers import CalDAV, Microsoft, ResponseError, SyncError, SyncStopped, graph_checklist, graph_fields, graph_task
 from cue.providers import parse_ical, render_ical
+from cue.recurrence import GRAPH_CUSTOM, WEEKDAYS, graph_repeat, next_occurrence
 from cue.store import Store
 from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
 
@@ -55,6 +57,61 @@ class StoreTest(unittest.TestCase):
         self.store.edit_task(key, {"completed": 1})
         self.assertTrue(self.store.task(key)["completed_at"])
         self.assertEqual(self.store.due_reminders(), [])
+
+    def test_completing_a_local_repeat_rolls_its_date_and_reminder_forward(self):
+        today = date.today()
+        reminder = datetime.combine(today, wall_time(9)).astimezone(timezone.utc).isoformat()
+        item = self.store.add_task("inbox", "Check the mail")
+        self.store.edit_task(item, {"recurrence": "FREQ=DAILY", "reminder": reminder})
+        self.assertEqual(self.store.task(item)["due"], today.isoformat())
+        self.store.edit_task(item, {"completed": 1})
+        result = self.store.task(item)
+        tomorrow = today + timedelta(days=1)
+        self.assertEqual(result["due"], tomorrow.isoformat())
+        self.assertEqual(datetime.fromisoformat(result["reminder"]).astimezone().time(), wall_time(9))
+        self.assertEqual(result["recurrence"], "FREQ=DAILY")
+        self.assertFalse(result["completed"])
+        self.assertEqual(len(self.store.tasks()), 1)
+
+    def test_tasksorg_repeat_advances_the_same_vtodo_and_preserves_a_relative_alarm(self):
+        self.store.add_account("dav", "tasksorg", "Tasks.org", "https://example.test/dav/", "test")
+        list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Tasks")
+        today = date.today()
+        raw = ICS.replace("DUE;VALUE=DATE:20261208", f"DTSTART;VALUE=DATE:{today - timedelta(days=1):%Y%m%d}\n"
+                          f"DUE;VALUE=DATE:{today:%Y%m%d}\nRRULE:FREQ=WEEKLY")
+        raw = raw.replace("TRIGGER;VALUE=DATE-TIME:20261208T090000Z", "TRIGGER;RELATED=END:-PT1H")
+        self.store.reconcile(list_id, [task(raw)])
+        item = self.store.tasks()[0]["id"]
+        self.store.edit_task(item, {"completed": 1})
+        advanced = self.store.pending(list_id)[0]
+        payload = render_ical(advanced)
+        self.assertIn(f"DUE;VALUE=DATE:{today + timedelta(days=7):%Y%m%d}", payload)
+        self.assertIn(f"DTSTART;VALUE=DATE:{today + timedelta(days=6):%Y%m%d}", payload)
+        self.assertIn("RRULE:FREQ=WEEKLY", payload)
+        self.assertIn("TRIGGER;RELATED=END:-PT1H", payload)
+        self.assertIn("UID:server-task", payload)
+        self.assertFalse(task(payload)["completed"])
+
+    def test_microsoft_completes_the_task_on_the_server_and_saves_the_next_occurrence(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        repeat = graph_repeat(WEEKDAYS, "2026-12-04")
+        due = lambda value: {"dateTime": value + "T00:00:00", "timeZone": "UTC"}
+        original = {"id": "walk", "title": "Take a walk", "status": "notStarted", "lastModifiedDateTime": "v1",
+                    "dueDateTime": due("2026-12-04"), "recurrence": repeat}
+        self.store.reconcile(list_id, [graph_task(original)])
+        item = self.store.tasks()[0]["id"]
+        self.store.edit_task(item, {"completed": 1})
+        self.assertEqual(self.store.task(item)["due"], "2026-12-04")
+        remote_next = dict(original, lastModifiedDateTime="v2", dueDateTime=due("2026-12-07"))
+        provider = Microsoft(None, None, None, access_token="fixture")
+        with patch.object(provider, "api", side_effect=[{"value": [dict(original, checklistItems=[])]}, remote_next]) as api:
+            self.assertFalse(sync_list(self.store, list_id, "work", provider))
+        api.assert_called_with("PATCH", "me/todo/lists/work/tasks/walk", {"status": "completed"})
+        self.assertEqual(self.store.task(item)["due"], "2026-12-07")
+        self.assertEqual(self.store.task(item)["recurrence"], WEEKDAYS)
+        self.assertFalse(self.store.task(item)["completed"])
+        self.assertEqual(len(self.store.tasks()), 1)
 
     def test_dirty_local_edit_is_not_overwritten(self):
         self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
@@ -136,6 +193,21 @@ class StoreTest(unittest.TestCase):
         reopened = Store(legacy)
         self.assertEqual(reopened.upsert_remote_list("ms", "work", "Renamed"), linked)
         self.assertEqual(reopened.lists("ms")[0]["hidden"], 1)
+
+    def test_existing_cached_repeats_are_restored_on_upgrade(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
+        self.store.add_account("dav", "tasksorg", "Tasks.org", "https://example.test/dav/", "test")
+        ms = self.store.upsert_remote_list("ms", "work", "Work")
+        dav = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Trips")
+        self.store.reconcile(ms, [graph_task({"id": "walk", "title": "Take a walk",
+                                             "dueDateTime": {"dateTime": "2026-12-07T00:00:00"},
+                                             "recurrence": graph_repeat(WEEKDAYS, "2026-12-07")})])
+        self.store.reconcile(dav, [task(ICS.replace("PRIORITY:1", "PRIORITY:1\nRRULE:FREQ=MONTHLY"))])
+        with self.store.db() as db:
+            db.execute("ALTER TABLE tasks DROP COLUMN recurrence")
+        upgraded = Store(self.store.path)
+        self.assertEqual({row["title"]: row["recurrence"] for row in upgraded.tasks()},
+                         {"Take a walk": WEEKDAYS, "Train tickets": "FREQ=MONTHLY"})
 
     def test_local_subtasks_persist_and_delete_as_a_branch(self):
         parent = self.store.add_task("inbox", "Parent")
@@ -397,6 +469,26 @@ class StoreTest(unittest.TestCase):
 
 
 class ProviderTest(unittest.TestCase):
+    def test_weekday_and_finite_repeat_rules_follow_the_calendar(self):
+        friday = date(2026, 12, 4)
+        self.assertEqual(next_occurrence(WEEKDAYS, friday.isoformat(), today=friday), ("2026-12-07", WEEKDAYS))
+        self.assertEqual(next_occurrence("FREQ=DAILY;COUNT=2", friday.isoformat(), today=friday),
+                         ("2026-12-05", "FREQ=DAILY;COUNT=1"))
+        self.assertEqual(next_occurrence("FREQ=DAILY;COUNT=1", friday.isoformat(), today=friday), (None, None))
+
+    def test_microsoft_repeat_writes_a_native_pattern_and_preserves_a_custom_rule(self):
+        due = "2026-12-07"
+        original = {"id": "walk", "title": "Take a walk", "dueDateTime": {"dateTime": due + "T00:00:00"}}
+        task = graph_task(original)
+        weekly = graph_fields(dict(task, recurrence="FREQ=WEEKLY"))["recurrence"]
+        self.assertEqual(weekly["pattern"]["daysOfWeek"], ["monday"])
+        self.assertEqual(weekly["range"], {"type": "noEnd", "startDate": due})
+        custom = {"pattern": {"type": "daily", "interval": 3}, "range": {"type": "noEnd", "startDate": due}}
+        task = graph_task(dict(original, recurrence=custom))
+        self.assertEqual(task["recurrence"], GRAPH_CUSTOM)
+        self.assertEqual(graph_fields(dict(task, title="Walk the dog")), {"title": "Walk the dog"})
+        self.assertEqual(graph_fields(dict(task, recurrence=None)), {"recurrence": None})
+
     def test_microsoft_online_account_uses_only_the_selected_gnome_token(self):
         def fixture(identifier, provider):
             account = SimpleNamespace(props=SimpleNamespace(

@@ -19,6 +19,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import APP_ID, VERSION, online_accounts
 from .providers import CalDAV, Microsoft, SyncError, SyncStopped, microsoft_sign_in
+from .recurrence import RepeatError
 from .store import LIST_COLORS, Store, new_id
 from .sync import check_microsoft_access, clear_secret, make_provider, save_secret
 from .sync import sync_account, sync_accounts, sync_retry_at, verify_migration
@@ -251,11 +252,18 @@ class Application(Adw.Application):
 
     def change_task(self, task_id, changes):
         if not changes:
-            return
-        self.store.edit_task(task_id, changes)
+            return True
+        try:
+            self.store.edit_task(task_id, changes)
+        except RepeatError as error:
+            self.notify(str(error))
+            if self.window:
+                self.window.refresh()
+            return False
         if "reminder" in changes or "completed" in changes:
             self.withdraw_notification(task_id)
         self.task_changed()
+        return True
 
     def complete_task(self, task_id):
         self.initialize()
