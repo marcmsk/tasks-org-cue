@@ -100,6 +100,8 @@ lists.
 Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
 whether the section is collapsed.
 
+When Cue reopens, it restores the last selected list or view.
+
 ### Optional direct Microsoft sign-in for distributors
 
 To ship browser sign-in under Cue's own name, register the build once with

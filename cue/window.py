@@ -211,8 +211,14 @@ class Window(Adw.ApplicationWindow):
         self.set_size_request(375, 420)
         self.app = app
         self.store = app.store
-        self.scope = "today"
-        self.day = date.today()
+        saved = self.store.setting("last-task-view", {})
+        scope = saved.get("scope", "today")
+        self.scope = tuple(scope) if isinstance(scope, list) else scope
+        self.day = None
+        if self.scope == "today":
+            self.day = date.today()
+        elif self.scope == "date":
+            self.day = date.fromisoformat(saved["date"])
         self.task_id = None
         self.cache = []
         self.tasks_by_id = {}
@@ -329,6 +335,12 @@ class Window(Adw.ApplicationWindow):
     def close_window(self, *_):
         self.app.closing_window(self)
         return False
+
+    def save_view(self):
+        view = {"scope": self.scope}
+        if self.scope == "date":
+            view["date"] = self.day.isoformat()
+        self.store.set_setting("last-task-view", view)
 
     def select_day(self, day):
         self.day = day

@@ -138,7 +138,10 @@ class Application(Adw.Application):
 
     def do_activate(self):
         self.initialize()
+        restoring = self.window is None and self.store.setting("last-task-view") is not None
         window = self.present()
+        if restoring:
+            return
         reminders = [] if self.sample_dir else [item for item in self.store.active_reminders()
                                                 if item["list_id"] not in window.hidden_lists]
         if reminders and not window.task_id:
@@ -148,6 +151,8 @@ class Application(Adw.Application):
 
     def do_shutdown(self):
         self.stopping = True
+        if self.window:
+            self.window.save_view()
         if self.sign_in_cancelled:
             self.sign_in_cancelled.set()
         if self.sync_cancelled:
@@ -196,6 +201,7 @@ class Application(Adw.Application):
 
     def closing_window(self, window):
         if window is self.window:
+            window.save_view()
             self.window = None
         if not self.held_for_background and self.sign_in_cancelled:
             self.sign_in_cancelled.set()
