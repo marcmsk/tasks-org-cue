@@ -63,6 +63,7 @@ class Store:
                     notified_for TEXT, snoozed_until TEXT, remote_id TEXT, remote_version TEXT,
                     raw TEXT, dirty INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
                     revision INTEGER NOT NULL DEFAULT 0, sync_error TEXT, migration_key TEXT UNIQUE,
+                    delete_conflict_version TEXT,
                     parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, relation_uid TEXT, parent_uid TEXT,
                     checklist_version TEXT, checklist_checked_at REAL,
                     recurrence TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
@@ -83,6 +84,7 @@ class Store:
                 ("checklist_checked_at", "REAL"),
                 ("recurrence", "TEXT"),
                 ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
+                ("delete_conflict_version", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -186,7 +188,8 @@ class Store:
             if keep_local:
                 db.execute(f"DELETE FROM tasks WHERE list_id IN ({account_lists}) AND deleted=1", (account_id,))
                 db.execute(f"""UPDATE tasks SET remote_id=NULL, remote_version=NULL,
-                    dirty=0, sync_error=NULL, relation_uid=NULL, parent_uid=NULL, migration_key=NULL,
+                    dirty=0, sync_error=NULL, delete_conflict_version=NULL,
+                    relation_uid=NULL, parent_uid=NULL, migration_key=NULL,
                     checklist_version=NULL, checklist_checked_at=NULL
                     WHERE list_id IN ({account_lists})""", (account_id,))
                 db.execute("UPDATE lists SET account_id=NULL, remote_id=NULL, migration_key=NULL WHERE account_id=?",
@@ -364,6 +367,34 @@ class Store:
     def sync_error(self, task_id, message):
         with self.db() as db:
             db.execute("UPDATE tasks SET sync_error=? WHERE id=?", (message, task_id))
+
+    def record_delete_conflict(self, task, remote_version, message):
+        with self.db() as db:
+            db.execute("""UPDATE tasks SET delete_conflict_version=?, sync_error=?
+                WHERE id=? AND deleted=1 AND revision=?""",
+                       (remote_version, message, task["id"], task["revision"]))
+
+    def delete_conflicts(self):
+        return self.query("""SELECT tasks.id, tasks.title, tasks.revision, tasks.delete_conflict_version,
+                lists.name AS list_name
+            FROM tasks JOIN lists ON lists.id=tasks.list_id
+            WHERE tasks.deleted=1 AND tasks.delete_conflict_version IS NOT NULL
+            ORDER BY list_name COLLATE NOCASE, tasks.title COLLATE NOCASE""")
+
+    def resolve_delete_conflict(self, task, *, delete):
+        version = task["delete_conflict_version"]
+        if delete and not version:
+            return False
+        with self.db() as db:
+            result = db.execute("""UPDATE tasks SET deleted=?, dirty=?, remote_version=?,
+                revision=revision+1, sync_error=NULL, delete_conflict_version=NULL,
+                checklist_checked_at=NULL
+                WHERE id=? AND deleted=1 AND revision=? AND delete_conflict_version=?""",
+                                (int(delete), int(delete), version, task["id"], task["revision"], version))
+            if result.rowcount and not delete:
+                db.execute("""UPDATE tasks SET checklist_checked_at=NULL WHERE
+                    id=(SELECT parent_id FROM tasks WHERE id=?)""", (task["id"],))
+            return bool(result.rowcount)
 
     def note_upload(self, task, remote=None):
         with self.db() as db:

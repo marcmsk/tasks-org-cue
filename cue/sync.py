@@ -1,4 +1,3 @@
-import logging
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -12,7 +11,9 @@ from gi.repository import Secret
 
 from . import APP_ID
 from . import online_accounts
-from .providers import CalDAV, Microsoft, ResponseError, SyncError, SyncStopped, check_sync_cancelled
+from .providers import CalDAV, Microsoft, MicrosoftDeleteConflict, ResponseError, SyncError, SyncStopped
+from .providers import check_sync_cancelled
+from .sync_log import LOG, log_unexpected
 
 
 SCHEMA = Secret.Schema.new(APP_ID + ".Account", Secret.SchemaFlags.NONE,
@@ -130,6 +131,8 @@ def sync_list(store, list_id, remote_list, provider, *, preview=None, started=No
         existing = provider.tasks(remote_list)
         pending = store.pending(list_id)
     index = {item["remote_id"]: item for item in existing}
+    LOG.debug("%s list fetched: %d remote items, %d pending changes",
+              type(provider).__name__, len(index), len(pending))
     problems = []
     try:
         for task in pending:
@@ -155,7 +158,12 @@ def sync_list(store, list_id, remote_list, provider, *, preview=None, started=No
                         and not task["deleted"] and getattr(error, "status", 500) >= 500
                         and (not task["parent_id"] or task["parent_uid"])):
                     message = "Check Microsoft To Do before retrying. The server may have received this new task."
-                store.sync_error(task["id"], message)
+                operation = "delete" if task["deleted"] else "update" if task["remote_id"] else "create"
+                LOG.warning("%s %s failed: %s", type(provider).__name__, operation, message)
+                if isinstance(error, MicrosoftDeleteConflict):
+                    store.record_delete_conflict(task, error.remote_version, message)
+                else:
+                    store.sync_error(task["id"], message)
                 problems.append(message)
                 continue
             store.note_upload(task, result)
@@ -171,6 +179,7 @@ def sync_list(store, list_id, remote_list, provider, *, preview=None, started=No
 
 def sync_account(store, account, *, provider=None, remote_lists=None, progress=None, cancelled=None):
     account_id = account["id"]
+    kind = account["kind"]
     discovered = []
     problems = []
     throttled = None
@@ -189,8 +198,10 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         message = retry_message(account, deadline)
         store.account_message(account_id, message)
         report(None)
+        LOG.debug("%s account deferred until its retry window", kind)
         return [item["id"] for item in store.lists(account_id)], message
 
+    LOG.info("Syncing %s account", kind)
     try:
         report("Finding task lists…")
         if provider is None:
@@ -202,9 +213,11 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
             remote_lists = provider.lists()
         discovered = [(store.upsert_remote_list(account_id, remote_id, name), remote_id, name)
                       for remote_id, name in remote_lists]
+        LOG.debug("%s account has %d lists", kind, len(discovered))
     except SyncStopped:
         stopped = True
     except SyncError as error:
+        LOG.warning("%s list discovery failed: %s", kind, error)
         if getattr(error, "status", None) == 429:
             throttled = error
         elif (account.get("endpoint", "").startswith(online_accounts.ACCOUNT_PREFIX)
@@ -212,11 +225,12 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
             problems.append("Microsoft didn’t grant access to To Do through this GNOME online account.")
         else:
             problems.append(str(error))
-    except Exception:
-        logging.exception("Could not discover an account's task lists")
+    except Exception as error:
+        log_unexpected("Could not discover an account's task lists", error)
         problems.append("Sync was interrupted. Existing tasks were kept.")
     for position, (list_id, remote_id, name) in enumerate(discovered, start=1):
         report(f"Syncing {position} of {len(discovered)} · {name}", refresh=True)
+        LOG.debug("Syncing %s list %d of %d", kind, position, len(discovered))
         try:
             problems.extend(sync_list(store, list_id, remote_id, provider, started=started, cancelled=cancelled,
                 preview=lambda: report(f"Syncing subtasks for {name}…", refresh=True),
@@ -225,14 +239,15 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
             stopped = True
             break
         except SyncError as error:
+            LOG.warning("%s list %d failed: %s", kind, position, error)
             if getattr(error, "status", None) == 429:
                 throttled = error
                 break
             problems.append(str(error))
             if getattr(error, "status", None) == 401:
                 break
-        except Exception:
-            logging.exception("Could not sync a task list")
+        except Exception as error:
+            log_unexpected("Could not sync a task list", error)
             problems.append("Sync was interrupted. Existing tasks were kept.")
         lists_done += 1
     if throttled:
@@ -243,6 +258,9 @@ def sync_account(store, account, *, provider=None, remote_lists=None, progress=N
         if deadline:
             store.set_setting(retry_key(account), {})
         message = problems[0] if problems else "Up to date"
+    LOG.info("%s account sync finished: %d of %d lists checked, %d issues, status=%s",
+             kind, lists_done, len(discovered), len(problems),
+             "waiting to retry" if throttled else "stopped" if stopped else "failed" if problems else "up to date")
     try:
         store.account_message(account_id, message)
     finally:

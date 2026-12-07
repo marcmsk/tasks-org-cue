@@ -32,8 +32,15 @@ class SyncStatusDialog(Adw.Dialog):
         content.append(status)
         self.accounts = Adw.PreferencesGroup(title="Accounts")
         content.append(self.accounts)
+        self.deletions = Adw.PreferencesGroup(title="Deletions to Review")
+        self.delete_rows = []
+        self.delete_conflicts = None
+        content.append(self.deletions)
 
         controls = margins(box(spacing=8, halign=Gtk.Align.END), 12)
+        log = Gtk.Button(label="Open Sync Log")
+        log.connect("clicked", lambda *_: app.open_sync_log())
+        controls.append(log)
         self.stop = Gtk.Button(label="Stop Sync")
         self.stop.connect("clicked", lambda *_: app.stop_sync())
         controls.append(self.stop)
@@ -100,3 +107,51 @@ class SyncStatusDialog(Adw.Dialog):
             subtitle = "\n".join(part for part in (account["username"], message) if part)
             self.rows[account_id].set_subtitle(GLib.markup_escape_text(subtitle))
         self.accounts.set_visible(bool(accounts))
+        self.update_delete_conflicts()
+
+    def update_delete_conflicts(self):
+        self.deletions.set_sensitive(not self.app.busy)
+        if self.app.busy:
+            return
+        conflicts = self.app.store.delete_conflicts()
+        self.deletions.set_visible(bool(conflicts))
+        if conflicts == self.delete_conflicts:
+            return
+        self.delete_conflicts = conflicts
+        for row in self.delete_rows:
+            self.deletions.remove(row)
+        self.delete_rows.clear()
+        for task in conflicts:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(task["title"]),
+                                subtitle=GLib.markup_escape_text(task["list_name"]))
+            review = Gtk.Button(label="Review", valign=Gtk.Align.CENTER)
+            review.connect("clicked", lambda _, entry=task: self.review_deletion(entry))
+            row.add_suffix(review)
+            self.deletions.add(row)
+            self.delete_rows.append(row)
+
+    def review_deletion(self, task):
+        body = f"“{task['title']}” changed in Microsoft To Do after Cue last downloaded it."
+        if not task["delete_conflict_version"]:
+            body += "\n\nMicrosoft did not provide a version Cue can use to confirm deletion."
+        dialog = Adw.AlertDialog(heading="Review Task Deletion", body=body)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("keep", "Keep Microsoft Copy")
+        if task["delete_conflict_version"]:
+            dialog.add_response("delete", "Confirm Deletion")
+            dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_close_response("cancel")
+
+        def decided(_dialog, response):
+            if response == "cancel":
+                return
+            if self.app.busy:
+                self.app.notify("Wait for the current sync to finish and review the deletion again.")
+            elif self.app.store.resolve_delete_conflict(task, delete=response == "delete"):
+                self.app.task_changed()
+            else:
+                self.app.notify("The task changed again. Review the latest deletion status.")
+            self.update()
+
+        dialog.connect("response", decided)
+        dialog.present(self)

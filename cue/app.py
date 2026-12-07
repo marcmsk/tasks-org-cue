@@ -23,6 +23,7 @@ from .recurrence import RepeatError
 from .store import LIST_COLORS, Store, new_id
 from .sync import check_microsoft_access, clear_secret, make_provider, save_secret
 from .sync import sync_account, sync_accounts, sync_retry_at, verify_migration
+from .sync_log import LOG, configure_sync_log, log_unexpected
 from .sync_status import SyncStatusDialog
 from .window import CSS, Window, box, icon_button, label, margins, scrolled
 
@@ -76,6 +77,7 @@ class Application(Adw.Application):
         self.removing_accounts = set()
         self.notification_ids = set()
         self.styled = False
+        self.sync_log_path = None
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -114,6 +116,13 @@ class Application(Adw.Application):
             self.seed_demo()
         else:
             self.store = Store()
+        try:
+            self.sync_log_path = configure_sync_log(
+                self.store.setting("debug-sync-logging", False),
+                directory=self.sample_dir.name if self.sample_dir else None,
+            )
+        except OSError as error:
+            logging.warning("Could not open the Cue sync log (%s)", type(error).__name__)
         self.apply_theme()
         self.update_background()
         GLib.timeout_add_seconds(12, self.tick)
@@ -329,8 +338,8 @@ class Application(Adw.Application):
                 result, error = future.result(), None
             except SyncError as caught:
                 result, error = None, str(caught)
-            except Exception:
-                logging.exception("Cue could not complete a background operation")
+            except Exception as caught:
+                log_unexpected("Cue could not complete a background operation", caught)
                 result, error = None, "The operation could not be completed. Check the system keyring and connection."
             if not self.stopping:
                 finished(result, error)
@@ -429,6 +438,7 @@ class Application(Adw.Application):
         cancel = threading.Event()
         self.sync_cancelled = cancel
         self.store.set_setting("last_sync", {"state": "running", "at": time()})
+        LOG.info("Sync started: %d accounts, manual=%s", len(account_ids), manual)
 
         def work():
             try:
@@ -452,6 +462,9 @@ class Application(Adw.Application):
             else:
                 state, message = "complete", "Accounts are up to date."
             self.store.set_setting("last_sync", {"state": state, "message": message, "at": time()})
+            LOG.info("Sync finished: %s", state)
+            if error:
+                LOG.warning("Sync job failed: %s", error)
             self.update_account_statuses()
             if (manual or cancel.is_set()) and not self.sync_dialog:
                 self.notify(message)
@@ -560,10 +573,34 @@ class Application(Adw.Application):
         running.add(keep)
         running.add(login)
         page.add(running)
+        diagnostics = Adw.PreferencesGroup(title="Sync Diagnostics")
+        debug = Adw.SwitchRow(title="Debug Sync Logging", subtitle="Record additional details about sync requests.",
+                              active=self.store.setting("debug-sync-logging", False))
+        debug.connect("notify::active", lambda row, _: self.set_debug_logging(row.get_active()))
+        diagnostics.add(debug)
+        log = Adw.ActionRow(title="Open Sync Log", activatable=True)
+        log.add_suffix(Gtk.Image(icon_name="document-open-symbolic"))
+        log.connect("activated", lambda *_: self.open_sync_log())
+        diagnostics.add(log)
+        page.add(diagnostics)
         dialog.add(page)
         keep.connect("notify::active", lambda row, _: self.set_background(row.get_active(), login))
         login.connect("notify::active", lambda row, _: self.autostart(row.get_active(), keep))
         dialog.present(self.present())
+
+    def set_debug_logging(self, enabled):
+        self.store.set_setting("debug-sync-logging", enabled)
+        LOG.setLevel(logging.DEBUG if enabled else logging.INFO)
+        LOG.info("Debug sync logging %s", "enabled" if enabled else "disabled")
+
+    def open_sync_log(self):
+        if self.sync_log_path is None:
+            self.notify("Cue couldn’t create the sync log.")
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(self.sync_log_path.as_uri(), None)
+        except GLib.Error:
+            self.notify("Cue couldn’t open the sync log.")
 
     def save_theme(self, theme):
         self.store.set_setting("theme", theme)

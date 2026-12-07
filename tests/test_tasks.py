@@ -135,6 +135,54 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.task(saved["id"])["title"], "Local edit")
         self.assertEqual(self.store.pending(list_id)[0]["remote_version"], '"1"')
 
+    def test_microsoft_delete_conflict_requires_review_and_rechecks_version(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        original = {"id": "remote", "title": "Original", "lastModifiedDateTime": "v1", "checklistItems": []}
+        self.store.reconcile(list_id, [graph_task(original)])
+        task_id = self.store.tasks()[0]["id"]
+        self.store.delete_task(task_id)
+        provider = Microsoft(None, None, None, access_token="fixture")
+
+        updated = dict(original, title="Updated in Microsoft", lastModifiedDateTime="v2")
+        with patch.object(provider, "api", return_value={"value": [updated]}) as api:
+            self.assertTrue(sync_list(self.store, list_id, "work", provider))
+            api.assert_called_once()
+        conflict, = self.store.delete_conflicts()
+        self.assertTrue(self.store.resolve_delete_conflict(conflict, delete=True))
+
+        newer = dict(updated, lastModifiedDateTime="v3")
+        with patch.object(provider, "api", return_value={"value": [newer]}) as api:
+            self.assertTrue(sync_list(self.store, list_id, "work", provider))
+            api.assert_called_once()
+        self.assertFalse(self.store.resolve_delete_conflict(conflict, delete=True))
+        latest, = self.store.delete_conflicts()
+        self.assertTrue(self.store.resolve_delete_conflict(latest, delete=True))
+
+        with patch.object(provider, "api", side_effect=[{"value": [newer]}, None]) as api:
+            self.assertEqual(sync_list(self.store, list_id, "work", provider), [])
+            api.assert_called_with("DELETE", "me/todo/lists/work/tasks/remote")
+        self.assertFalse(self.store.delete_conflicts())
+        self.assertFalse(self.store.pending(list_id))
+
+    def test_microsoft_delete_conflict_can_keep_the_server_copy(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        original = {"id": "remote", "title": "Original", "lastModifiedDateTime": "v1", "checklistItems": []}
+        self.store.reconcile(list_id, [graph_task(original)])
+        task_id = self.store.tasks()[0]["id"]
+        self.store.delete_task(task_id)
+        provider = Microsoft(None, None, None, access_token="fixture")
+        updated = dict(original, title="Updated in Microsoft", lastModifiedDateTime="v2")
+        with patch.object(provider, "api", return_value={"value": [updated]}) as api:
+            self.assertTrue(sync_list(self.store, list_id, "work", provider))
+            conflict, = self.store.delete_conflicts()
+            self.assertTrue(self.store.resolve_delete_conflict(conflict, delete=False))
+            self.assertEqual(sync_list(self.store, list_id, "work", provider), [])
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["GET", "GET"])
+        self.assertEqual(self.store.task(task_id)["title"], updated["title"])
+        self.assertFalse(self.store.delete_conflicts())
+
     def test_disconnect_can_keep_lists_and_unsynced_changes(self):
         self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
         list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Trips")

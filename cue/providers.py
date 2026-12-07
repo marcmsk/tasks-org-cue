@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat, graph_repeat_rule
+from .sync_log import LOG
 
 
 DAV = "{DAV:}"
@@ -27,6 +28,12 @@ LIMIT = 16 * 1024 * 1024
 
 class SyncError(Exception):
     pass
+
+
+class MicrosoftDeleteConflict(SyncError):
+    def __init__(self, remote_version):
+        self.remote_version = remote_version or ""
+        super().__init__("A task changed in Microsoft To Do before deletion. Review it in Sync Status.")
 
 
 class SyncStopped(Exception):
@@ -58,11 +65,13 @@ def request(method, url, headers=None, body=None):
     try:
         with build_opener(NoRedirect()).open(Request(url, data=body, headers=headers or {}, method=method),
                                              timeout=15) as result:
+            LOG.debug("HTTP %s returned %d", method, result.status)
             data = result.read(LIMIT + 1)
             if len(data) > LIMIT:
                 raise SyncError("The server response exceeded the size limit.")
             return data, result.headers
     except HTTPError as error:
+        LOG.debug("HTTP %s returned %d", method, error.code)
         raise ResponseError(error.code, error.headers) from None
     except (URLError, TimeoutError, OSError):
         raise SyncError("Could not reach the server. Check your connection and account URL.") from None
@@ -744,8 +753,9 @@ class Microsoft:
                 return None
             raise SyncError("This task was removed on Microsoft To Do. The local edit was kept.")
         if task["deleted"]:
-            if not task["remote_version"] or remote["remote_version"] != task["remote_version"]:
-                raise SyncError("The Microsoft copy changed. The local edit was kept.")
+            if (task.get("delete_conflict_version") is not None or not task["remote_version"]
+                    or remote["remote_version"] != task["remote_version"]):
+                raise MicrosoftDeleteConflict(remote["remote_version"])
             self.api("DELETE", path)
             return None
         values = graph_fields(task)
@@ -760,7 +770,10 @@ class Microsoft:
             conflicts = set(values) & set(server_values)
             grouped_conflict = any(set(values) & group and set(server_values) & group for group in groups)
             if conflicts or grouped_conflict:
+                LOG.debug("Microsoft edit conflict: local fields=%s, server fields=%s",
+                          sorted(values), sorted(server_values))
                 raise SyncError("The Microsoft copy changed. The local edit was kept.")
+            LOG.debug("Rebased Microsoft edit: fields=%s", sorted(values))
         return graph_task(self.api("PATCH", path, values)) if values else remote
 
     def write_checklist(self, base, task, remote):
@@ -773,7 +786,10 @@ class Microsoft:
         values = {"displayName": task["title"], "isChecked": bool(task["completed"])}
         if not task["remote_id"]:
             return graph_checklist(parent_uid, self.api("POST", base, values))
-        if not remote or remote["remote_version"] != task["remote_version"]:
+        if (not remote or remote["remote_version"] != task["remote_version"]
+                or task.get("delete_conflict_version") is not None):
+            if task["deleted"]:
+                raise MicrosoftDeleteConflict(remote["remote_version"])
             raise SyncError("The Microsoft copy of this subtask changed. The local edit was kept.")
         path = base + "/" + quote(json.loads(remote["raw"])["id"], safe="")
         if task["deleted"]:
