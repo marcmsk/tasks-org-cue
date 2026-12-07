@@ -72,9 +72,16 @@ CSS = """
 .cue-calendar-day .cue-numeral { font-variant-numeric: tabular-nums; }
 .cue-calendar-day.cue-selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
 .cue-calendar-day.cue-today.cue-selected { background: transparent; }
-.cue-calendar-day.cue-today.cue-selected .cue-numeral {
-    background: var(--accent-bg-color); min-width: 32px; min-height: 32px; border-radius: 16px;
+.cue-calendar-day .cue-today-marker {
+    background: #d1d1d5; color: #252527;
+    min-width: 32px; min-height: 32px; border-radius: 16px;
 }
+.cue-dark .cue-calendar-day .cue-today-marker { background: #a4a4aa; }
+.cue-calendar-day.cue-selected .cue-today-marker {
+    background: var(--accent-bg-color); color: var(--accent-fg-color);
+}
+.cue-calendar-day.cue-today:not(.cue-selected) .cue-workload { color: #44444a; }
+.cue-calendar-day:not(.cue-today) .cue-workload { opacity: .38; }
 .cue-calendar-day.cue-past:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .40; }
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
@@ -161,10 +168,11 @@ class MiniCalendar(Gtk.Box):
         first, length = calendar.monthrange(self.month.year, self.month.month)
         for n in range(1, length + 1):
             day = self.month.replace(day=n)
+            is_today = day == today
             stamp = day.isoformat()
             done = completed[stamp]
             remaining = due[stamp] - done
-            tip = (f"Today · {done} of {due[stamp]} completed" if day == today else
+            tip = (f"Today · {done} of {due[stamp]} completed" if is_today else
                    f"{day.strftime('%A %d %B')} · {remaining} open {'task' if remaining == 1 else 'tasks'}")
             button = Gtk.Button(tooltip_text=tip)
             button.update_property([Gtk.AccessibleProperty.LABEL], [tip])
@@ -172,7 +180,7 @@ class MiniCalendar(Gtk.Box):
             button.add_css_class("cue-calendar-day")
             if day == self.selection:
                 button.add_css_class("cue-selected")
-            if day == today:
+            if is_today:
                 button.add_css_class("cue-today")
             elif day < today:
                 button.add_css_class("cue-past")
@@ -181,13 +189,17 @@ class MiniCalendar(Gtk.Box):
             numeral = label(str(n), "cue-numeral")
             numeral.set_xalign(0.5)
             numeral.set_valign(Gtk.Align.CENTER)
-            if day == today:
-                numeral.set_halign(Gtk.Align.CENTER)
-            if day > today and remaining:
+            if is_today or (day > today and remaining):
                 overlay = Gtk.Overlay(child=numeral)
-                marks = Gtk.DrawingArea(can_target=False)
-                marks.set_draw_func(self.draw_workload, remaining)
-                overlay.add_overlay(marks)
+                if is_today:
+                    overlay.add_css_class("cue-today-marker")
+                    overlay.set_halign(Gtk.Align.CENTER)
+                    overlay.set_valign(Gtk.Align.CENTER)
+                if remaining:
+                    marks = Gtk.DrawingArea(can_target=False)
+                    marks.add_css_class("cue-workload")
+                    marks.set_draw_func(self.draw_workload, remaining)
+                    overlay.add_overlay(marks)
                 button.set_child(overlay)
             else:
                 button.set_child(numeral)
@@ -200,7 +212,7 @@ class MiniCalendar(Gtk.Box):
         x, y = width / 2, height / 2
         color = widget.get_color()
         ctx.set_line_cap(1)
-        ctx.set_source_rgba(color.red, color.green, color.blue, 0.38)
+        ctx.set_source_rgba(color.red, color.green, color.blue, color.alpha)
         ctx.set_line_width(1.45)
         half = min(10, remaining * 2)
         ctx.move_to(x - half, y + 10)
