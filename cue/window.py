@@ -36,6 +36,18 @@ def icon_button(icon, description, fn=None):
     return button
 
 
+def list_badge(name, color_class):
+    badge = box(spacing=5, valign=Gtk.Align.CENTER, tooltip_text=name)
+    badge.add_css_class("cue-list-badge")
+    badge.add_css_class(color_class)
+    dot = Gtk.Box(valign=Gtk.Align.CENTER)
+    dot.add_css_class("cue-list-dot")
+    badge.append(dot)
+    badge.append(label(name, "caption", single_line_mode=True,
+                       max_width_chars=16, ellipsize=Pango.EllipsizeMode.END))
+    return badge
+
+
 def scrolled(child):
     return Gtk.ScrolledWindow(child=child, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
 
@@ -744,17 +756,9 @@ class Window(Adw.ApplicationWindow):
             line.append(label(tone.title(), "caption", "cue-priority", f"cue-priority-{tone}",
                               valign=Gtk.Align.CENTER, tooltip_text=f"{tone.title()} priority"))
         if show_list_badge:
-            local = task["account_id"] is None
-            list_name = task["list_name"]
-            badge = box(spacing=5, valign=Gtk.Align.CENTER, tooltip_text=f"Local · {list_name}" if local else list_name)
-            badge.add_css_class("cue-list-badge")
-            badge.add_css_class("cue-list-local" if local else f"cue-c{task['list_color']}")
-            dot = Gtk.Box(valign=Gtk.Align.CENTER)
-            dot.add_css_class("cue-list-dot")
-            badge.append(dot)
-            badge.append(label("Local" if local else list_name, "caption", single_line_mode=True,
-                               max_width_chars=16, ellipsize=Pango.EllipsizeMode.END))
-            line.append(badge)
+            if task["account_id"] is None:
+                line.append(list_badge("Local", "cue-list-local"))
+            line.append(list_badge(task["list_name"], f"cue-c{task['list_color']}"))
         line.append(Gtk.Image(icon_name="go-next-symbolic"))
         row.set_child(line)
         if nested:
