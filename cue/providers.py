@@ -560,6 +560,10 @@ def graph_checklist(parent_uid, item):
                 completed_at=graph_datetime({"dateTime": checked_time}))
 
 
+def graph_importance(priority):
+    return "high" if 0 < priority < 5 else "low" if priority > 5 else "normal"
+
+
 def graph_fields(task):
     base = graph_task(json.loads(task["raw"])) if task["raw"] else {}
     result = {}
@@ -578,9 +582,9 @@ def graph_fields(task):
         result["isReminderOn"] = bool(task["reminder"])
         result["reminderDateTime"] = {"dateTime": task["reminder"][:19],
                                       "timeZone": "UTC"} if task["reminder"] else None
-    if task["priority"] != base.get("priority"):
-        result["importance"] = ("high" if 0 < task["priority"] < 5
-                                else "low" if task["priority"] > 5 else "normal")
+    importance = graph_importance(task["priority"])
+    if not base or importance != graph_importance(base["priority"]):
+        result["importance"] = importance
     if task["completed"] != base.get("completed"):
         result["status"] = "completed" if task["completed"] else "notStarted"
     return result

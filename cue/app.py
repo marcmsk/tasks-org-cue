@@ -216,6 +216,8 @@ class Application(Adw.Application):
             self.sign_in_cancelled.set()
 
     def quit_cue(self):
+        if self.window:
+            self.window.flush_editor()
         self.quit()
 
     def open_task(self, task_id):
@@ -291,8 +293,6 @@ class Application(Adw.Application):
     def complete_task(self, task_id):
         self.initialize()
         self.change_task(task_id, {"completed": 1})
-        if self.window and self.window.task_id == task_id and (task := self.store.task(task_id)):
-            self.window.build_editor(task)
 
     def snooze_task(self, task_id):
         self.initialize()

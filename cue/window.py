@@ -122,6 +122,15 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
 .cue-task-row.cue-task-selected { background: color-mix(in srgb, var(--accent-bg-color) 33%, transparent); }
 .cue-task-row.cue-subtask-drop-before { box-shadow: inset 0 2px var(--accent-bg-color); }
 .cue-task-row.cue-subtask-drop-after { box-shadow: inset 0 -2px var(--accent-bg-color); }
+.cue-editor-field, .cue-editor-field textview, .cue-editor-field textview text {
+    transition: background-color 450ms ease-out;
+}
+.cue-editor-field.cue-field-saved,
+.cue-editor-field.cue-field-saved textview,
+.cue-editor-field.cue-field-saved textview text {
+    background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
+    transition-duration: 0ms;
+}
 """
 
 
@@ -242,6 +251,8 @@ class Window(Adw.ApplicationWindow):
         self.collapsed_groups = set(self.store.setting("collapsed-list-groups", []))
         self.completed_collapsed = self.store.setting("completed-collapsed", False)
         self.subtask_rows = None
+        self.editor_update = None
+        self.editor_commits = []
         self.day_stamp = date.today()
         self.connect("close-request", self.close_window)
 
@@ -348,6 +359,7 @@ class Window(Adw.ApplicationWindow):
         self.root.add_toast(Adw.Toast(title=message))
 
     def close_window(self, *_):
+        self.flush_editor()
         self.app.closing_window(self)
         return False
 
@@ -409,6 +421,10 @@ class Window(Adw.ApplicationWindow):
             self.right.set_show_sidebar(False)
             self.task_id = None
             self.subtask_rows = None
+            self.editor_update = None
+            self.editor_commits.clear()
+        if self.editor_update:
+            self.editor_update(self.tasks_by_id[self.task_id])
         self.day_stamp = date.today()
         self.calendar.tasks = self.visible_tasks
         self.calendar.select(self.day)
@@ -792,6 +808,7 @@ class Window(Adw.ApplicationWindow):
         self.app.task_changed()
 
     def open_task(self, task_id):
+        self.flush_editor()
         task = self.store.task(task_id)
         if not task:
             self.toast("This task is no longer available")
@@ -808,9 +825,12 @@ class Window(Adw.ApplicationWindow):
             self.open_task(row.task_id)
 
     def close_details(self, *_):
-        self.right.set_show_sidebar(False)
+        self.flush_editor()
         self.task_id = None
         self.subtask_rows = None
+        self.editor_update = None
+        self.editor_commits.clear()
+        self.right.set_show_sidebar(False)
         self.render_tasks()
 
     def render_subtasks(self):
@@ -852,23 +872,28 @@ class Window(Adw.ApplicationWindow):
         group.append(add)
         return group
 
-    def date_row(self, title, value):
+    def date_row(self, title, value, changed):
         row = Adw.ActionRow(title=title)
         calendar_widget = Gtk.Calendar()
         button = Gtk.MenuButton(label=short_date(value) if value else "Choose", valign=Gtk.Align.CENTER)
         popover = Gtk.Popover()
         popover.set_child(calendar_widget)
         button.set_popover(popover)
-        button.stamp = value
-        if value:
-            current = date.fromisoformat(value)
-            calendar_widget.select_day(GLib.DateTime.new_local(current.year, current.month, current.day, 12, 0, 0))
+
+        def display(stamp):
+            nonlocal value
+            value = stamp
+            button.set_label(short_date(stamp) if stamp else "Choose")
+
+        def show(*_args):
+            day = date.fromisoformat(value) if value else date.today()
+            with calendar_widget.handler_block(selection):
+                calendar_widget.select_day(GLib.DateTime.new_local(day.year, day.month, day.day, 12, 0, 0))
 
         def date_selected(widget):
             stamp = widget.get_date().format("%F")
-            button.stamp = stamp
-            button.set_label(short_date(stamp))
             popover.popdown()
+            changed(stamp)
 
         def reselect_day(gesture, _count, x, y):
             # Gtk.Calendar only emits day-selected when its selection changes.
@@ -878,24 +903,20 @@ class Window(Adw.ApplicationWindow):
                 gesture.set_state(Gtk.EventSequenceState.CLAIMED)
                 date_selected(calendar_widget)
 
-        def clear_date(*_args):
-            button.stamp = None
-            button.set_label("Choose")
-
-        calendar_widget.connect("day-selected", date_selected)
+        selection = calendar_widget.connect("day-selected", date_selected)
+        popover.connect("show", show)
         click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY, propagation_phase=Gtk.PropagationPhase.CAPTURE)
         click.connect("pressed", reselect_day)
         calendar_widget.add_controller(click)
-        clear = icon_button("edit-clear-symbolic", f"Clear {title.lower()}", clear_date)
+        clear = icon_button("edit-clear-symbolic", f"Clear {title.lower()}", lambda *_: changed(None))
         clear.set_valign(Gtk.Align.CENTER)
         row.add_suffix(button)
         row.add_suffix(clear)
-        return row, button
+        return row, display
 
-    def repeat_row(self, rule, due):
+    def repeat_row(self, rule, due, changed):
         row = Adw.ActionRow(title="Repeat")
-        button = Gtk.MenuButton(label=repeat_description(rule, due.stamp), valign=Gtk.Align.CENTER, can_shrink=True)
-        button.repeat_rule = rule
+        button = Gtk.MenuButton(label=repeat_description(rule, due()), valign=Gtk.Align.CENTER, can_shrink=True)
         popover = Gtk.Popover()
         choices = margins(box(True, 2), 5)
         popover.set_child(choices)
@@ -904,15 +925,19 @@ class Window(Adw.ApplicationWindow):
         row.set_activatable_widget(button)
 
         def display(recurrence):
-            button.repeat_rule = recurrence
-            button.set_label(repeat_description(recurrence, due.stamp))
+            nonlocal rule
+            rule = recurrence
+            button.set_label(repeat_description(rule, due()))
+
+        def choose(recurrence):
             popover.popdown()
+            changed(recurrence)
 
         for value, name in REPEAT_CHOICES:
             option = Gtk.Button(label=name)
             option.add_css_class("flat")
             option.get_child().set_xalign(0)
-            option.connect("clicked", lambda _, recurrence=value: display(recurrence))
+            option.connect("clicked", lambda _, recurrence=value: choose(recurrence))
             choices.append(option)
         choices.append(Gtk.Separator())
         custom = Gtk.Button(label="Custom…")
@@ -921,11 +946,11 @@ class Window(Adw.ApplicationWindow):
 
         def open_custom(*_args):
             popover.popdown()
-            self.custom_repeat(button.repeat_rule, due.stamp, display)
+            self.custom_repeat(rule, due(), changed)
 
         custom.connect("clicked", open_custom)
         choices.append(custom)
-        return row, button
+        return row, display
 
     def custom_repeat(self, rule, due, apply):
         pattern = repeat_pattern(rule) or RepeatPattern("DAILY")
@@ -1023,14 +1048,99 @@ class Window(Adw.ApplicationWindow):
             minutes.update()
             row.set_text(f"{hours.get_value_as_int():02d}:{minutes.get_value_as_int():02d}")
             popover.popdown()
+            row.emit("entry-activated")
 
         popover.connect("show", show)
         use.connect("clicked", apply)
         return row
 
+    def flush_editor(self):
+        for commit in tuple(self.editor_commits):
+            commit()
+
+    def watch_editor_text(self, widget, emitter, read, write, save):
+        pending = 0
+
+        def commit(*_args):
+            nonlocal pending
+            if pending:
+                GLib.source_remove(pending)
+                pending = 0
+                save(read())
+
+        def elapsed():
+            nonlocal pending
+            pending = 0
+            save(read())
+            return GLib.SOURCE_REMOVE
+
+        def changed(*_args):
+            nonlocal pending
+            if pending:
+                GLib.source_remove(pending)
+            pending = GLib.timeout_add(450, elapsed)
+
+        handler = emitter.connect("changed", changed)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", commit)
+        widget.add_controller(focus)
+        if isinstance(widget, Adw.EntryRow):
+            widget.connect("entry-activated", commit)
+        self.editor_commits.append(commit)
+
+        def display(value):
+            if not pending and read() != value:
+                with emitter.handler_block(handler):
+                    write(value)
+
+        return display
+
+    @staticmethod
+    def highlight_saved(widget):
+        def fade():
+            widget.saved_highlight = 0
+            widget.remove_css_class("cue-field-saved")
+            return GLib.SOURCE_REMOVE
+
+        if previous := getattr(widget, "saved_highlight", 0):
+            GLib.source_remove(previous)
+        widget.add_css_class("cue-editor-field")
+        widget.add_css_class("cue-field-saved")
+        widget.saved_highlight = GLib.timeout_add(350, fade)
+
     def build_editor(self, task):
         empty(self.editor)
+        self.editor_commits.clear()
         self.subtask_rows = None
+        task_id = task["id"]
+        current = task
+        updating = False
+        displays = {}
+
+        def update(latest, force=()):
+            nonlocal current, updating
+            changed = {key for key in displays if current[key] != latest[key]}
+            changed.update(force)
+            if "due" in changed:
+                changed.add("recurrence")
+            current = latest
+            updating = True
+            try:
+                for key, display in displays.items():
+                    if key in changed:
+                        display(latest[key])
+            finally:
+                updating = False
+
+        def apply(widget, field, value):
+            if updating or self.task_id != task_id or current[field] == value:
+                return
+            if self.app.change_task(task_id, {field: value}):
+                self.highlight_saved(widget)
+            if self.task_id == task_id:
+                # Recurring tasks can advance their due date and remain open.
+                update(current, force=(field,))
+
         microsoft_step = task["account_kind"] == "microsoft" and (task["parent_id"] or task["parent_uid"])
         if parent := self.tasks_by_id.get(task["parent_id"]):
             back = Gtk.Button(label=f"Parent: {parent['title']}", halign=Gtk.Align.FILL)
@@ -1040,25 +1150,94 @@ class Window(Adw.ApplicationWindow):
             self.editor.append(back)
         identity = Adw.PreferencesGroup()
         title = Adw.EntryRow(title="Title", text=task["title"])
+
+        def save_title(value):
+            if value:
+                title.remove_css_class("error")
+                title.set_tooltip_text(None)
+                apply(title, "title", value)
+            else:
+                title.add_css_class("error")
+                title.set_tooltip_text("Enter a task title")
+
+        displays["title"] = self.watch_editor_text(title, title, lambda: title.get_text().strip(),
+                                                    title.set_text, save_title)
         identity.add(title)
         self.editor.append(identity)
         fields = Adw.PreferencesGroup()
         completed = Adw.SwitchRow(title="Completed", active=bool(task["completed"]))
+        displays["completed"] = lambda value: completed.set_active(bool(value))
+        completed.connect("notify::active", lambda row, _: apply(row, "completed", int(row.get_active())))
         fields.add(completed)
         if not microsoft_step:
-            due_row, due = self.date_row("Due date", task["due"])
+            due_row, displays["due"] = self.date_row("Due date", task["due"],
+                                                     lambda stamp: apply(due_row, "due", stamp))
             fields.add(due_row)
-            repeat_field, repeat = self.repeat_row(task["recurrence"], due)
+            repeat_field, displays["recurrence"] = self.repeat_row(
+                task["recurrence"], lambda: current["due"],
+                lambda rule: apply(repeat_field, "recurrence", rule),
+            )
             fields.add(repeat_field)
             reminder_time = local_time(task["reminder"]) if task["reminder"] else None
-            reminder_row, reminder = self.date_row("Reminder date", reminder_time.date().isoformat() if reminder_time else None)
+
+            def save_reminder(widget, day):
+                value = None
+                if day:
+                    old = local_time(current["reminder"]) if current["reminder"] else None
+                    entered = time.get_text().strip()
+                    try:
+                        if len(entered) not in (4, 5) or entered[-3] != ":":
+                            raise ValueError
+                        wall_time = datetime.strptime(f"{day} {entered}", "%Y-%m-%d %H:%M")
+                    except ValueError:
+                        time.add_css_class("error")
+                        time.set_tooltip_text("Enter a reminder time in HH:MM format")
+                        if widget is reminder_row:
+                            self.toast("Enter a reminder time in HH:MM format")
+                        return
+                    if old and old.replace(tzinfo=None, second=0, microsecond=0) == wall_time:
+                        value = current["reminder"]
+                    else:
+                        value = wall_time.astimezone(timezone.utc).isoformat(timespec="seconds")
+                time.remove_css_class("error")
+                time.set_tooltip_text(None)
+                apply(widget, "reminder", value)
+
+            reminder_row, show_reminder_date = self.date_row(
+                "Reminder date", reminder_time.date().isoformat() if reminder_time else None,
+                lambda day: save_reminder(reminder_row, day),
+            )
             fields.add(reminder_row)
+
+            def save_time(*_args):
+                if current["reminder"]:
+                    save_reminder(time, local_time(current["reminder"]).date().isoformat())
+
             time = self.time_row(reminder_time)
+            show_time = self.watch_editor_text(time, time, lambda: time.get_text().strip(),
+                                               time.set_text, save_time)
+
+            def show_reminder(stamp):
+                value = local_time(stamp) if stamp else None
+                show_reminder_date(value.date().isoformat() if value else None)
+                show_time(value.strftime("%H:%M") if value else "09:00")
+
+            displays["reminder"] = show_reminder
             fields.add(time)
             value = task["priority"]
-            choices = [0, 1, 5, 9] + ([value] if value not in (0, 1, 5, 9) else [])
-            names = ["None", "High", "Medium", "Low"] + ([f"Priority {value}"] if len(choices) > 4 else [])
-            priority = Adw.ComboRow(title="Priority", model=Gtk.StringList.new(names), selected=choices.index(value))
+            choices = [0, 1, 5, 9]
+            names = Gtk.StringList.new(["None", "High", "Medium", "Low"])
+            priority = Adw.ComboRow(title="Priority", model=names)
+
+            def show_priority(level):
+                if level not in choices:
+                    choices.append(level)
+                    names.append(f"Priority {level}")
+                priority.set_selected(choices.index(level))
+
+            show_priority(value)
+            displays["priority"] = show_priority
+            priority.connect("notify::selected", lambda row, _: apply(row, "priority", choices[row.get_selected()]))
             fields.add(priority)
         self.editor.append(fields)
         if not microsoft_step:
@@ -1071,49 +1250,22 @@ class Window(Adw.ApplicationWindow):
             notes_frame = Gtk.Frame(child=notes)
             notes_frame.set_size_request(-1, 95)
             self.editor.append(notes_frame)
-        if task["sync_error"]:
-            self.editor.append(label(task["sync_error"], "error", wrap=True))
-        buttons = box(spacing=8)
-        remove = Gtk.Button(label="Delete")
+            buffer = notes.get_buffer()
+            displays["notes"] = self.watch_editor_text(
+                notes, buffer, lambda: buffer.get_text(*buffer.get_bounds(), False),
+                buffer.set_text, lambda value: apply(notes_frame, "notes", value),
+            )
+        error = label("", "error", wrap=True)
+
+        def show_error(message):
+            error.set_label(message or "")
+            error.set_visible(bool(message))
+
+        show_error(task["sync_error"])
+        displays["sync_error"] = show_error
+        self.editor.append(error)
+        remove = Gtk.Button(label="Delete", halign=Gtk.Align.START)
         remove.add_css_class("destructive-action")
-        remove.connect("clicked", lambda *_: self.app.confirm_delete(task["id"], task["title"]))
-        buttons.append(remove)
-        save = Gtk.Button(label="Save", hexpand=True)
-        save.add_css_class("suggested-action")
-        buttons.append(save)
-        self.editor.append(buttons)
-
-        def save_task(*_args):
-            name = title.get_text().strip()
-            if not name:
-                self.toast("Enter a task title")
-                title.grab_focus()
-                return
-            changes = dict(title=name, completed=int(completed.get_active()))
-            if not microsoft_step:
-                stamp = None
-                if reminder.stamp:
-                    value = time.get_text().strip()
-                    if (reminder_time and reminder.stamp == reminder_time.date().isoformat()
-                            and value == reminder_time.strftime("%H:%M")):
-                        stamp = task["reminder"]
-                    else:
-                        try:
-                            wall_time = datetime.strptime(f"{reminder.stamp} {value}", "%Y-%m-%d %H:%M")
-                            stamp = wall_time.astimezone(timezone.utc).isoformat(timespec="seconds")
-                        except ValueError:
-                            self.toast("Enter a reminder time in HH:MM format")
-                            time.grab_focus()
-                            return
-                buf = notes.get_buffer()
-                changes.update(notes=buf.get_text(*buf.get_bounds(), False), due=due.stamp,
-                               reminder=stamp, priority=choices[priority.get_selected()], recurrence=repeat.repeat_rule)
-            changes = {key: value for key, value in changes.items() if task[key] != value}
-            if not self.app.change_task(task["id"], changes):
-                return
-            refreshed = self.store.task(task["id"])
-            if refreshed:
-                self.build_editor(refreshed)
-                self.toast("Task saved")
-
-        save.connect("clicked", save_task)
+        remove.connect("clicked", lambda *_: self.app.confirm_delete(task_id, current["title"]))
+        self.editor.append(remove)
+        self.editor_update = update

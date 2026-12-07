@@ -135,6 +135,42 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.task(saved["id"])["title"], "Local edit")
         self.assertEqual(self.store.pending(list_id)[0]["remote_version"], '"1"')
 
+    def test_microsoft_medium_priority_survives_normal_importance_round_trip(self):
+        self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
+        list_id = self.store.upsert_remote_list("ms", "work", "Work")
+        original = {"id": "remote", "title": "Task", "lastModifiedDateTime": "v1",
+                    "importance": "high", "checklistItems": []}
+        self.store.reconcile(list_id, [graph_task(original)])
+        task_id = self.store.tasks()[0]["id"]
+        self.store.edit_task(task_id, {"priority": 5})
+        normal = dict(original, importance="normal", lastModifiedDateTime="v2")
+        provider = Microsoft(None, None, None, access_token="fixture")
+        with patch.object(provider, "api", side_effect=[{"value": [original]}, normal]) as api:
+            self.assertEqual(sync_list(self.store, list_id, "work", provider), [])
+            api.assert_called_with("PATCH", "me/todo/lists/work/tasks/remote", {"importance": "normal"})
+
+        reopened = Store(self.store.path)
+        refreshed = dict(normal, title="New title from Microsoft", lastModifiedDateTime="v3")
+        reopened.reconcile(list_id, [graph_task(refreshed)])
+        item = reopened.task(task_id)
+        self.assertEqual(item["title"], refreshed["title"])
+        self.assertEqual(item["priority"], 5)
+        self.assertFalse(item["dirty"])
+        self.assertEqual(graph_fields(item), {})
+
+        reopened.edit_task(task_id, {"priority": 0})
+        with patch.object(provider, "api", return_value={"value": [refreshed]}) as api:
+            self.assertEqual(sync_list(reopened, list_id, "work", provider), [])
+            api.assert_called_once()
+        self.assertEqual(reopened.task(task_id)["priority"], 0)
+        reopened.edit_task(task_id, {"priority": 5})
+        with patch.object(provider, "api", return_value={"value": [refreshed]}) as api:
+            self.assertEqual(sync_list(reopened, list_id, "work", provider), [])
+            api.assert_called_once()
+        self.assertEqual(reopened.task(task_id)["priority"], 5)
+        reopened.reconcile(list_id, [graph_task(dict(refreshed, importance="low", lastModifiedDateTime="v4"))])
+        self.assertEqual(reopened.task(task_id)["priority"], 9)
+
     def test_microsoft_delete_conflict_requires_review_and_rechecks_version(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "test", "")
         list_id = self.store.upsert_remote_list("ms", "work", "Work")

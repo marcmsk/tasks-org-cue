@@ -421,7 +421,9 @@ class Store:
     def reconcile(self, list_id, remote_tasks, *, complete=True, checked_parents=None):
         with self.db() as db:
             old = {row["remote_id"]: row for row in db.execute(
-                "SELECT * FROM tasks WHERE list_id=? AND remote_id IS NOT NULL", (list_id,))}
+                """SELECT tasks.*, accounts.kind AS account_kind FROM tasks
+                JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
+                WHERE tasks.list_id=? AND tasks.remote_id IS NOT NULL""", (list_id,))}
             next_order = {row["parent_uid"]: row["next_order"] for row in db.execute("""
                 SELECT parent_uid,MAX(sort_order)+1 AS next_order FROM tasks
                 WHERE list_id=? AND parent_uid IS NOT NULL GROUP BY parent_uid""", (list_id,))}
@@ -429,6 +431,10 @@ class Store:
                 prior = old.pop(remote["remote_id"], None)
                 if prior and prior["dirty"]:
                     continue
+                # Graph's normal importance represents both None and Medium in Cue.
+                if (prior and prior["account_kind"] == "microsoft" and prior["priority"] == 5
+                        and remote["priority"] == 0 and not remote.get("parent_uid")):
+                    remote = dict(remote, priority=5)
                 if prior and all(prior[field] == remote.get(field)
                                  for field in ("remote_version", "raw", "completed_at", *RELATIONS, *FIELDS)):
                     continue
