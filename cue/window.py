@@ -596,7 +596,7 @@ class Window(Adw.ApplicationWindow):
         tasks = self.cache if current_list and current_list["hidden"] else self.visible_tasks
         if needle:
             tasks = [task for task in tasks if needle in " ".join((task["title"] + " " + task["notes"]).casefold().split())]
-        show_list_badge = self.scope in ("today", "upcoming")
+        show_list_badge = current_list is None
         if self.scope == "today":
             name, groups = "Today", [
                 ("Overdue", [t for t in tasks if t["due"] and t["due"] < today and not t["completed"]]),
@@ -709,11 +709,8 @@ class Window(Adw.ApplicationWindow):
             title.set_attributes(attrs)
         words.append(title)
         parts = []
-        if not nested:
-            if not show_list_badge and task["list_id"] != self.scope:
-                parts.append(task["list_name"])
-            if parent := self.tasks_by_id.get(task["parent_id"]):
-                parts.append(" ".join(parent["title"].split()))
+        if not nested and (parent := self.tasks_by_id.get(task["parent_id"])):
+            parts.append(" ".join(parent["title"].split()))
         children = self.children.get(task["id"])
         if children:
             checked = sum(child["completed"] for child in children)
