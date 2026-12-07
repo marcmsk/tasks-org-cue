@@ -572,6 +572,18 @@ class Application(Adw.Application):
         general.add(indicator)
         indicator.connect("notify::active", lambda row, _: self.set_sync_indicator(row.get_active()))
         page.add(general)
+        unscheduled = Adw.PreferencesGroup(title="Unscheduled Tasks")
+        for key, title, subtitle, default in (
+            ("unscheduled-first", "Show Unscheduled Tasks First",
+             "Place tasks without a due date before dated tasks.", True),
+            ("unscheduled-section", "Separate Unscheduled Section",
+             "Give open tasks without a due date their own heading.", False),
+        ):
+            option = Adw.SwitchRow(title=title, subtitle=subtitle, active=self.store.setting(key, default))
+            option.connect("notify::active", lambda row, _, setting=key:
+                           self.set_task_display(setting, row.get_active()))
+            unscheduled.add(option)
+        page.add(unscheduled)
         running = Adw.PreferencesGroup(title="Background")
         keep = Adw.SwitchRow(title="Keep Running After Closing the Window",
                              subtitle="Continue syncing and delivering reminders.",
@@ -620,6 +632,11 @@ class Application(Adw.Application):
     def set_sync_indicator(self, enabled):
         self.store.set_setting("show-sync-indicator", enabled)
         self.update_sync_status()
+
+    def set_task_display(self, setting, enabled):
+        self.store.set_setting(setting, enabled)
+        if self.window:
+            self.window.render_tasks()
 
     def set_background(self, value, login):
         self.store.set_setting("background", value)

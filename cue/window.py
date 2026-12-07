@@ -636,7 +636,7 @@ class Window(Adw.ApplicationWindow):
             groups = [(short_date(due), items) for due, items in index.items()]
         elif self.scope == "reminders":
             active = {item["id"] for item in self.store.active_reminders()}
-            name, groups = "Reminders", [("", [t for t in tasks if t["id"] in active])]
+            name, groups = "Reminders", self.task_sections(t for t in tasks if t["id"] in active)
         else:
             if self.scope == "date":
                 name = self.day.strftime("%A, %d %B")
@@ -650,8 +650,7 @@ class Window(Adw.ApplicationWindow):
                 name = current_list["name"] if current_list else "All Tasks"
                 current = [t for t in tasks if (needle or not t["parent_id"]) and
                            (self.scope == "all" or t["list_id"] == self.scope)]
-            groups = [("", [t for t in current if not t["completed"]]),
-                      ("Completed", [t for t in current if t["completed"]])]
+            groups = self.task_sections(current)
         self.title.set_label(name)
         for heading, items in groups:
             if not items:
@@ -676,6 +675,26 @@ class Window(Adw.ApplicationWindow):
                                       description="" if needle else "Use the field below to add a task.")
             page.add_css_class("compact")
             self.task_groups.append(page)
+
+    def task_sections(self, tasks):
+        dated, unscheduled, completed = [], [], []
+        for task in tasks:
+            if task["completed"]:
+                completed.append(task)
+            elif task["due"]:
+                dated.append(task)
+            else:
+                unscheduled.append(task)
+        first = self.store.setting("unscheduled-first", True)
+        if first:
+            completed.sort(key=lambda task: bool(task["due"]))
+        if self.store.setting("unscheduled-section", False):
+            groups = [("", dated), ("Unscheduled", unscheduled)]
+            if first:
+                groups.reverse()
+        else:
+            groups = [("", unscheduled + dated if first else dated + unscheduled)]
+        return groups + [("Completed", completed)]
 
     def populate_task_rows(self, rows, tasks, show_list_badge):
         for task in tasks:
