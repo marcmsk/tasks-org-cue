@@ -491,6 +491,17 @@ class Application(Adw.Application):
             self.sync_dialog.connect("closed", lambda *_: setattr(self, "sync_dialog", None))
             self.sync_dialog.present(self.present())
 
+    def has_sync_issues(self):
+        accounts = self.store.accounts()
+        if not accounts:
+            return False
+        state = self.store.setting("last_sync", {}).get("state")
+        if state in ("failed", "waiting", "running"):
+            return True
+        normal_messages = ("", "Up to date", "Waiting to sync", "Sync stopped")
+        return (any(account["message"] and account["message"] not in normal_messages for account in accounts)
+                or self.store.has_task_sync_errors())
+
     def update_sync_status(self):
         if self.window:
             self.window.update_sync_indicator()
@@ -556,7 +567,7 @@ class Application(Adw.Application):
                                   model=Gtk.StringList.new(["Follow System", "Light", "Dark"]))
         general.add(appearance)
         appearance.connect("notify::selected", lambda row, _: self.save_theme(row.get_selected()))
-        indicator = Adw.SwitchRow(title="Show Sync Indicator", subtitle="Show a spinner in the header while syncing.",
+        indicator = Adw.SwitchRow(title="Show Sync Indicator", subtitle="Show sync progress and warnings in the header.",
                                   active=self.store.setting("show-sync-indicator", True))
         general.add(indicator)
         indicator.connect("notify::active", lambda row, _: self.set_sync_indicator(row.get_active()))

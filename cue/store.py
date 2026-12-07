@@ -368,6 +368,11 @@ class Store:
         with self.db() as db:
             db.execute("UPDATE tasks SET sync_error=? WHERE id=?", (message, task_id))
 
+    def has_task_sync_errors(self):
+        return bool(self.query("""SELECT 1 FROM tasks JOIN lists ON lists.id=tasks.list_id
+            WHERE tasks.dirty=1 AND tasks.sync_error IS NOT NULL AND lists.account_id IS NOT NULL
+            LIMIT 1"""))
+
     def record_delete_conflict(self, task, remote_version, message):
         with self.db() as db:
             db.execute("""UPDATE tasks SET delete_conflict_version=?, sync_error=?

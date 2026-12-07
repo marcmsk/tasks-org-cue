@@ -87,7 +87,8 @@ Emblems** to see a badge for uncleared GNOME notifications.
 **Menu → Sync Status…** shows live list progress, the last result, and when
 Cue will sync next. **Stop Sync** lets the current request finish and pauses
 automatic sync until you choose **Sync Now** or restart Cue.
-Turn **Show Sync Indicator** on or off under **Preferences → Appearance**.
+Click the header spinner or warning icon to open Sync Status. Turn both
+indicators on or off under **Preferences → Appearance → Show Sync Indicator**.
 
 Use an account's **Remove from Cue**
 button to disconnect it locally. Choose **Keep Local Copy** to keep its

@@ -68,6 +68,7 @@ CSS = """
 .cue-dark .cue-sidebar { --cue-sidebar-color: #262628; }
 .cue-dark .cue-detail { background: #252527; }
 .cue-dark .cue-content { background: #1d1d1f; }
+.cue-sync-warning { color: var(--warning-color, #955a08); }
 .cue-calendar-day { padding: 0; min-width: 32px; min-height: 34px; border-radius: 8px; font-weight: normal; }
 .cue-calendar-day .cue-numeral { font-variant-numeric: tabular-nums; }
 .cue-calendar-day.cue-selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
@@ -269,7 +270,11 @@ class Window(Adw.ApplicationWindow):
                               menu_model=app.main_menu())
         menu.add_css_class("flat")
         header.pack_end(menu)
-        self.sync_indicator = Gtk.Spinner(valign=Gtk.Align.CENTER, tooltip_text="Syncing tasks…")
+        self.sync_indicator = Gtk.Button(action_name="app.sync-status")
+        self.sync_indicator.add_css_class("flat")
+        self.sync_spinner = Gtk.Spinner(width_request=16, height_request=16)
+        self.sync_warning = Gtk.Image(icon_name="dialog-warning-symbolic")
+        self.sync_warning.add_css_class("cue-sync-warning")
         header.pack_end(self.sync_indicator)
         self.update_sync_indicator()
 
@@ -345,9 +350,16 @@ class Window(Adw.ApplicationWindow):
         self.calendar.queue_draw()
 
     def update_sync_indicator(self):
-        active = self.app.sync_cancelled is not None and self.store.setting("show-sync-indicator", True)
-        self.sync_indicator.set_spinning(active)
-        self.sync_indicator.set_visible(active)
+        enabled = self.store.setting("show-sync-indicator", True)
+        active = enabled and self.app.sync_cancelled is not None
+        warning = enabled and not active and self.app.has_sync_issues()
+        self.sync_spinner.set_spinning(active)
+        self.sync_indicator.set_visible(active or warning)
+        if active or warning:
+            self.sync_indicator.set_child(self.sync_spinner if active else self.sync_warning)
+            status = "Syncing tasks. Open Sync Status" if active else "Sync needs attention. Open Sync Status"
+            self.sync_indicator.set_tooltip_text(status)
+            self.sync_indicator.update_property([Gtk.AccessibleProperty.LABEL], [status])
 
     def sidebar_size_changed(self, split, _prop):
         split.set_show_sidebar(not split.get_collapsed())
