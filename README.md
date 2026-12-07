@@ -9,15 +9,21 @@ The screenshots use sample tasks and accounts.
 
 ### Today in dark mode
 
-![Today with calendar workload marks, Favorites and their sidebar controls, recurring tasks, colored labels, and a collapsed Completed section.](docs/screenshots/cue-today-dark.png)
+![Today in dark mode with its blue calendar marker, workload marks, and colored list badges. On-device tasks also show a gray Local badge.](docs/screenshots/cue-today-dark.png)
 
 ### Upcoming in light mode
 
-![Upcoming tasks grouped by due date, with colored list labels and the account's add and collapse controls on hover.](docs/screenshots/cue-upcoming-light.png)
+![Upcoming tasks grouped by due date, with colored list badges and a gray Today marker.](docs/screenshots/cue-upcoming-light.png)
 
 ### Live search and task details
 
-![The Home list filtered by “water,” with a recurring task's reminder, priority, subtasks, and notes open alongside the results.](docs/screenshots/cue-task-details-dark.png)
+![The Home list filtered by “water,” with the green calendar marker and the autosaving Task Details panel open. Subtasks have drag handles.](docs/screenshots/cue-task-details-dark.png)
+
+### Unscheduled tasks and preferences
+
+![The Unscheduled sidebar view with tasks from multiple lists. A crossed-out calendar appears before each task's badges.](docs/screenshots/cue-unscheduled-light.png)
+
+![Preferences for sorting undated tasks, showing the Unscheduled sidebar view, and configuring a due-date notification time.](docs/screenshots/cue-preferences-light.png)
 
 ### Custom Repeat
 
@@ -25,7 +31,7 @@ The screenshots use sample tasks and accounts.
 
 ### Sync status
 
-![A Microsoft To Do sync in progress, with the percentage, next sync time, account status, and Stop Sync button visible.](docs/screenshots/cue-sync-status-dark.png)
+![A sync warning in the header and the Sync Status dialog showing a sample Microsoft To Do deletion to review and the Open Sync Log button.](docs/screenshots/cue-sync-status-dark.png)
 
 ## Run on GNOME
 
@@ -59,8 +65,10 @@ to notify at a chosen local time for tasks without an explicit reminder.
 Cue checks for these notifications on the task's due date.
 
 In Task Details, pick a reminder date and use the clock button to choose the
-hour and minute, or type the time directly. Use **Add a subtask…** to create a
-subtask. You can check it off under its parent or open it to edit it.
+hour and minute, or type the time directly. Task Details saves edits
+automatically and briefly highlights each saved field. Use **Add a subtask…**
+to create a subtask. You can check it off, open it to edit it, or drag its handle
+to reorder it under the same parent.
 Local and CalDAV tasks support nested subtasks. Microsoft To Do syncs subtasks
 as single-level checklist items with a title and completion state.
 
@@ -100,13 +108,19 @@ downloaded tasks and unsynced changes under **On This Device**.
 If Microsoft rate-limits a sync, Accounts shows the retry time. Cue keeps
 downloaded tasks and retries while the app is running.
 
-Right-click a sidebar list or use its gear menu to change its color. Today and
-Upcoming show that list's name and color next to each task. Use the eye button
-to hide a list from the sidebar and combined views. **Menu → Show Hidden Lists**
+Right-click a sidebar list or use its gear menu to change its color. Combined
+views show each task's list name and color. On-device tasks also show a **Local**
+badge. The calendar's Today marker picks up the color of the selected list.
+Use the eye button to hide a list from the sidebar and combined views.
+**Menu → Show Hidden Lists**
 reveals hidden lists so you can open or restore them individually.
 Use the search field above the tasks to filter the current view by title or
 notes. Choose **All Tasks** to search across lists. Press **Ctrl+F** to focus
 the field.
+
+Tasks without a due date show a crossed-out calendar. Under
+**Preferences → Unscheduled Tasks**, choose where undated tasks sort and whether
+to show the **Unscheduled** sidebar view.
 
 Star a list to move it to **Favorites**. Hover over an account heading to
 reveal its sign-in name, the **+** button, and the arrow for collapsing its
@@ -146,6 +160,32 @@ CalDAV sync preserves untouched iCalendar metadata, and Cue leaves conflicting
 local edits pending for review. The sync and migration tests use fixtures. Live
 provider interoperability and GNOME Shell notification delivery need real
 accounts and an installed desktop session to verify.
+
+## Changelog
+
+### Unreleased
+
+- Task Details now autosaves edits and briefly highlights the saved field.
+  Drag subtask handles to change their order, and select Today directly when
+  filling a blank date.
+- The optional **Unscheduled** sidebar view collects tasks without due dates.
+  Preferences control whether undated tasks sort first or last, and a
+  crossed-out calendar marks them in task rows.
+- Combined views show colored list badges and a separate **Local** badge for
+  on-device tasks. The calendar's Today marker follows the selected list's
+  color, with a contrasting workload line. Sidebar headings and hover controls
+  are smaller.
+- Opt in to due-date notifications at a configurable local time for tasks
+  without an explicit reminder.
+- The clickable header sync indicator opens **Sync Status** and shows a warning
+  when sync needs attention. Cue keeps a rotating sync log, with optional debug
+  logging in **Preferences → Sync Diagnostics**.
+- Microsoft To Do date edits can sync across unrelated server changes.
+  **Sync Status** lets you review deletions blocked by a changed server copy.
+  Cue preserves an explicit **Medium** priority on this device when Microsoft
+  reports normal importance.
+
+## Credits
 
 The launcher is adapted from [Tasks.org artwork](https://github.com/tasks/tasks/blob/main/graphics/icon.svg),
 distributed by that project under the [GNU GPL v3](https://github.com/tasks/tasks/blob/main/LICENSE).
