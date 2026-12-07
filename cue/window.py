@@ -8,6 +8,9 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
 
 
+UNSCHEDULED_ICON = "cue-calendar-off-symbolic"
+
+
 def box(vertical=False, spacing=0, **kwargs):
     return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
                    spacing=spacing, **kwargs)
@@ -604,7 +607,7 @@ class Window(Adw.ApplicationWindow):
         if self.scope == "reminders" or reminders_visible:
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
         if self.show_unscheduled:
-            self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", "cue-calendar-off-symbolic"))
+            self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", UNSCHEDULED_ICON))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
         if favorites := [item for item in visible if item["favorite"]]:
             heading = box()
@@ -775,6 +778,10 @@ class Window(Adw.ApplicationWindow):
             line.append(Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text=task["sync_error"]))
         if task["recurrence"]:
             line.append(Gtk.Image(icon_name="media-playlist-repeat-symbolic", tooltip_text="Recurring task"))
+        if not task["due"]:
+            unscheduled = Gtk.Image(icon_name=UNSCHEDULED_ICON, tooltip_text="No due date")
+            unscheduled.update_property([Gtk.AccessibleProperty.LABEL], ["No due date"])
+            line.append(unscheduled)
         if priority := task["priority"]:
             tone = "high" if priority < 5 else "low" if priority > 5 else "medium"
             line.append(label(tone.title(), "caption", "cue-priority", f"cue-priority-{tone}",
