@@ -273,6 +273,23 @@ class StoreTest(unittest.TestCase):
         reopened.delete_task(parent)
         self.assertFalse(reopened.tasks())
 
+    def test_subtasks_can_be_reordered_and_keep_their_order(self):
+        parent = self.store.add_task("inbox", "Parent")
+        first = self.store.add_subtask(parent, "First")
+        second = self.store.add_subtask(parent, "Second")
+        third = self.store.add_subtask(parent, "Third")
+
+        self.assertTrue(self.store.move_subtask(third, first))
+        reopened = Store(self.store.path)
+        children = reopened.query("""SELECT id FROM tasks WHERE parent_id=? AND deleted=0
+            ORDER BY sort_order,rowid""", (parent,))
+        self.assertEqual([item["id"] for item in children], [third, first, second])
+        self.assertTrue(reopened.move_subtask(third, second, after=True))
+        children = reopened.query("""SELECT id FROM tasks WHERE parent_id=? AND deleted=0
+            ORDER BY sort_order,rowid""", (parent,))
+        self.assertEqual([item["id"] for item in children], [first, second, third])
+        self.assertFalse(reopened.move_subtask(parent, first))
+
     def test_remote_subtasks_link_when_parent_arrives_and_cycles_stay_visible(self):
         self.store.add_account("dav", "caldav", "Test", "https://example.test/dav/", "test")
         list_id = self.store.upsert_remote_list("dav", "https://example.test/tasks/", "Tasks")
@@ -531,6 +548,26 @@ class ProviderTest(unittest.TestCase):
                 self.assertEqual(remote["due"], day)
                 self.assertEqual(graph_fields(dict(remote, raw=None))["dueDateTime"], due)
                 self.assertEqual(graph_fields(dict(remote, title="Updated")), {"title": "Updated"})
+
+    @local_timezone("UTC")
+    def test_microsoft_rebases_due_edit_across_unrelated_version_change(self):
+        original = {"id": "fixture", "title": "Task", "lastModifiedDateTime": "v1"}
+        task = dict(graph_task(original), id="local", list_id="list", due="2026-12-07", deleted=0,
+                    parent_id=None, parent_uid=None)
+        latest = graph_task(dict(original, lastModifiedDateTime="v2", categories=["Work"]))
+        updated = dict(original, lastModifiedDateTime="v3",
+                       dueDateTime={"dateTime": "2026-12-07T00:00:00", "timeZone": "UTC"})
+        provider = Microsoft(None, None, None, access_token="fixture")
+        with patch.object(provider, "api", return_value=updated) as api:
+            result = provider.write("list", task, latest)
+        api.assert_called_once_with("PATCH", "me/todo/lists/list/tasks/fixture",
+                                    {"dueDateTime": updated["dueDateTime"]})
+        self.assertEqual(result["due"], "2026-12-07")
+
+        changed_due = graph_task(dict(original, lastModifiedDateTime="v2",
+                                      dueDateTime={"dateTime": "2026-12-08T00:00:00", "timeZone": "UTC"}))
+        with self.assertRaisesRegex(SyncError, "Microsoft copy changed"):
+            provider.write("list", task, changed_due)
 
     def test_weekday_and_finite_repeat_rules_follow_the_calendar(self):
         friday = date(2026, 12, 4)

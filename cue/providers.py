@@ -743,12 +743,24 @@ class Microsoft:
             if task["deleted"]:
                 return None
             raise SyncError("This task was removed on Microsoft To Do. The local edit was kept.")
-        if not task["remote_version"] or remote["remote_version"] != task["remote_version"]:
-            raise SyncError("The Microsoft copy changed. The local edit was kept.")
         if task["deleted"]:
+            if not task["remote_version"] or remote["remote_version"] != task["remote_version"]:
+                raise SyncError("The Microsoft copy changed. The local edit was kept.")
             self.api("DELETE", path)
             return None
         values = graph_fields(task)
+        if not task["remote_version"]:
+            raise SyncError("The Microsoft copy changed. The local edit was kept.")
+        if remote["remote_version"] != task["remote_version"]:
+            # Microsoft can bump a task's version for metadata Cue does not edit (for
+            # example checklist activity). Rebase a field-level PATCH when the
+            # downloaded copy did not change the same logical field.
+            server_values = graph_fields(dict(remote, raw=task["raw"]))
+            groups = ({"dueDateTime", "recurrence"}, {"isReminderOn", "reminderDateTime"})
+            conflicts = set(values) & set(server_values)
+            grouped_conflict = any(set(values) & group and set(server_values) & group for group in groups)
+            if conflicts or grouped_conflict:
+                raise SyncError("The Microsoft copy changed. The local edit was kept.")
         return graph_task(self.api("PATCH", path, values)) if values else remote
 
     def write_checklist(self, base, task, remote):

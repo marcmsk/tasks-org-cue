@@ -65,7 +65,7 @@ class Store:
                     revision INTEGER NOT NULL DEFAULT 0, sync_error TEXT, migration_key TEXT UNIQUE,
                     parent_id TEXT REFERENCES tasks(id) ON DELETE SET NULL, relation_uid TEXT, parent_uid TEXT,
                     checklist_version TEXT, checklist_checked_at REAL,
-                    recurrence TEXT,
+                    recurrence TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(list_id, remote_id)
                 );
                 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due);
@@ -82,9 +82,15 @@ class Store:
                 ("checklist_version", "TEXT"),
                 ("checklist_checked_at", "REAL"),
                 ("recurrence", "TEXT"),
+                ("sort_order", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+                    if name == "sort_order":
+                        db.execute("""UPDATE tasks AS current SET sort_order=(
+                            SELECT COUNT(*)-1 FROM tasks AS earlier
+                            WHERE earlier.parent_id=current.parent_id AND earlier.rowid<=current.rowid
+                        ) WHERE current.parent_id IS NOT NULL""")
             db.execute("CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id)")
             if "raw" in columns:
                 self.update_cached_microsoft_due_dates(db)
@@ -250,13 +256,36 @@ class Store:
     def add_subtask(self, parent_id, title):
         task_id = new_id()
         with self.db() as db:
-            row = db.execute("""INSERT INTO tasks(id,list_id,parent_id,title,dirty)
-                SELECT ?,tasks.list_id,tasks.id,?,lists.account_id IS NOT NULL FROM tasks
+            row = db.execute("""INSERT INTO tasks(id,list_id,parent_id,title,dirty,sort_order)
+                SELECT ?,tasks.list_id,tasks.id,?,lists.account_id IS NOT NULL,
+                    COALESCE((SELECT MAX(child.sort_order)+1 FROM tasks AS child
+                              WHERE child.parent_id=tasks.id), 0)
+                FROM tasks
                 JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
                 WHERE tasks.id=? AND tasks.deleted=0
                 AND (accounts.kind IS NOT 'microsoft' OR (tasks.parent_id IS NULL AND tasks.parent_uid IS NULL))""",
                              (task_id, title, parent_id))
             return task_id if row.rowcount else None
+
+    def move_subtask(self, task_id, target_id, *, after=False):
+        """Move one sibling beside another without creating a remote task edit."""
+        with self.db() as db:
+            rows = db.execute("""SELECT id,parent_id FROM tasks WHERE id IN (?,?)
+                AND deleted=0""", (task_id, target_id)).fetchall()
+            by_id = {row["id"]: row for row in rows}
+            source = by_id.get(task_id)
+            target = by_id.get(target_id)
+            if (not source or not target or not source["parent_id"]
+                    or source["parent_id"] != target["parent_id"]):
+                return False
+            siblings = [row["id"] for row in db.execute("""SELECT id FROM tasks
+                WHERE parent_id=? AND deleted=0 ORDER BY sort_order,rowid""", (source["parent_id"],))]
+            siblings.remove(task_id)
+            position = siblings.index(target_id) + int(after)
+            siblings.insert(position, task_id)
+            db.executemany("UPDATE tasks SET sort_order=? WHERE id=?",
+                           [(position, sibling) for position, sibling in enumerate(siblings)])
+            return True
 
     def edit_task(self, task_id, changes):
         if set(changes) - set(FIELDS):
@@ -362,6 +391,9 @@ class Store:
         with self.db() as db:
             old = {row["remote_id"]: row for row in db.execute(
                 "SELECT * FROM tasks WHERE list_id=? AND remote_id IS NOT NULL", (list_id,))}
+            next_order = {row["parent_uid"]: row["next_order"] for row in db.execute("""
+                SELECT parent_uid,MAX(sort_order)+1 AS next_order FROM tasks
+                WHERE list_id=? AND parent_uid IS NOT NULL GROUP BY parent_uid""", (list_id,))}
             for remote in remote_tasks:
                 prior = old.pop(remote["remote_id"], None)
                 if prior and prior["dirty"]:
@@ -381,11 +413,16 @@ class Store:
                                 prior["notified_for"] if same_reminder else None,
                                 prior["snoozed_until"] if same_reminder else None, *relations, prior["id"]))
                 else:
+                    parent_uid = remote.get("parent_uid")
+                    sort_order = next_order.get(parent_uid, 0) if parent_uid else 0
+                    if parent_uid:
+                        next_order[parent_uid] = sort_order + 1
                     db.execute("""INSERT INTO tasks(id,list_id,title,notes,due,reminder,priority,completed,
-                        recurrence,completed_at,remote_id,remote_version,raw,relation_uid,parent_uid)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        recurrence,completed_at,remote_id,remote_version,raw,relation_uid,parent_uid,sort_order)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                (new_id(), list_id, *values, remote.get("completed_at"),
-                                remote["remote_id"], remote["remote_version"], remote["raw"], *relations))
+                                remote["remote_id"], remote["remote_version"], remote["raw"], *relations,
+                                sort_order))
             db.executemany("DELETE FROM tasks WHERE id=? AND dirty=0",
                            [(row["id"],) for row in old.values() if not row["dirty"]
                             and (complete or checked_parents and row["parent_uid"] in checked_parents)])
@@ -459,11 +496,11 @@ class Store:
                 key = f"{source['id']}:{target_list_id}"
                 copy_id = new_id()
                 result = db.execute("""INSERT INTO tasks
-                    (id,list_id,title,notes,due,reminder,priority,completed,completed_at,dirty,migration_key)
-                    VALUES (?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(migration_key) DO NOTHING""",
+                    (id,list_id,title,notes,due,reminder,priority,completed,completed_at,dirty,migration_key,sort_order)
+                    VALUES (?,?,?,?,?,?,?,?,?,1,?,?) ON CONFLICT(migration_key) DO NOTHING""",
                                     (copy_id, target_list_id, source["title"], source["notes"],
                                      source["due"], source["reminder"], source["priority"],
-                                     source["completed"], source["completed_at"], key))
+                                     source["completed"], source["completed_at"], key, source["sort_order"]))
                 if result.rowcount:
                     added.append((copy_id, source["parent_id"]))
                 else:

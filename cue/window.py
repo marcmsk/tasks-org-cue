@@ -3,7 +3,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
 
@@ -78,6 +78,7 @@ CSS = """
 .cue-calendar-day.cue-past:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .40; }
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
+.cue-sidebar-heading { min-height: 34px; }
 .cue-sidebar-list { border-radius: 8px; }
 .cue-sidebar-list.cue-sidebar-hover { background: color-mix(in srgb, currentColor 8%, transparent); }
 .cue-sidebar-row.cue-scope-selected, .cue-sidebar-list.cue-scope-selected {
@@ -112,6 +113,8 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
 .cue-priority-low { color: var(--accent-color, #1a5fb4); }
 .cue-task-row { padding: 8px; }
 .cue-task-row.cue-task-selected { background: color-mix(in srgb, var(--accent-bg-color) 33%, transparent); }
+.cue-task-row.cue-subtask-drop-before { box-shadow: inset 0 2px var(--accent-bg-color); }
+.cue-task-row.cue-subtask-drop-after { box-shadow: inset 0 -2px var(--accent-bg-color); }
 """
 
 
@@ -383,6 +386,8 @@ class Window(Adw.ApplicationWindow):
             for tag in tags:
                 if isinstance(tag, str) and tag.strip():
                     self.categories[task["account_id"]][tag].add(task["id"])
+        for children in self.children.values():
+            children.sort(key=lambda child: (child["sort_order"], child["title"].casefold(), child["id"]))
         list_selected = self.scope in self.lists_by_id and (self.show_hidden or self.scope not in self.hidden_lists)
         tag_selected = isinstance(self.scope, tuple) and self.scope[1] in self.categories.get(self.scope[0], {})
         if not (list_selected or tag_selected or self.scope in ("today", "upcoming", "all", "date", "reminders")):
@@ -475,6 +480,7 @@ class Window(Adw.ApplicationWindow):
     def sidebar_group(self, title, lists, account=None):
         group_id = account["id"] if account else "local"
         heading = box(spacing=4)
+        heading.add_css_class("cue-sidebar-heading")
         heading.set_margin_top(12)
         heading.set_margin_start(8)
         name = label(title, "heading", "dim-label", single_line_mode=True, ellipsize=Pango.EllipsizeMode.END)
@@ -536,9 +542,11 @@ class Window(Adw.ApplicationWindow):
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
         if favorites := [item for item in visible if item["favorite"]]:
-            heading = label("Favorites", "heading", "dim-label")
+            heading = box()
+            heading.add_css_class("cue-sidebar-heading")
             heading.set_margin_start(8)
             heading.set_margin_top(12)
+            heading.append(label("Favorites", "heading", "dim-label"))
             self.navigation.append(heading)
             for item in favorites:
                 self.navigation.append(self.sidebar_row(item["name"], item["id"], item=item))
@@ -657,6 +665,8 @@ class Window(Adw.ApplicationWindow):
         row.task_id = task["id"]
         row.add_css_class("cue-task-row")
         line = box(spacing=8)
+        if nested:
+            line.append(Gtk.Image(icon_name="list-drag-handle-symbolic", tooltip_text="Drag to reorder"))
         title_text = " ".join(task["title"].split()) or "Untitled task"
         checkbox = Gtk.CheckButton(active=bool(task["completed"]), valign=Gtk.Align.CENTER)
         checkbox.update_property([Gtk.AccessibleProperty.LABEL], [f"Complete {title_text}"])
@@ -708,7 +718,48 @@ class Window(Adw.ApplicationWindow):
             line.append(badge)
         line.append(Gtk.Image(icon_name="go-next-symbolic"))
         row.set_child(line)
+        if nested:
+            self.make_subtask_orderable(row, task["id"])
         return row
+
+    def make_subtask_orderable(self, row, task_id):
+        source = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        source.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(task_id))
+        row.add_controller(source)
+
+        target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+
+        def mark(y):
+            after = y >= row.get_height() / 2
+            row.remove_css_class("cue-subtask-drop-before" if after else "cue-subtask-drop-after")
+            row.add_css_class("cue-subtask-drop-after" if after else "cue-subtask-drop-before")
+
+        def enter(_target, _x, y):
+            mark(y)
+            return Gdk.DragAction.MOVE
+
+        def motion(_target, _x, y):
+            mark(y)
+            return Gdk.DragAction.MOVE
+
+        def leave(*_args):
+            row.remove_css_class("cue-subtask-drop-before")
+            row.remove_css_class("cue-subtask-drop-after")
+
+        def drop(_target, moved_id, _x, y):
+            leave()
+            if moved_id == task_id:
+                return False
+            if not self.store.move_subtask(moved_id, task_id, after=y >= row.get_height() / 2):
+                return False
+            self.refresh()
+            return True
+
+        target.connect("enter", enter)
+        target.connect("motion", motion)
+        target.connect("leave", leave)
+        target.connect("drop", drop)
+        row.add_controller(target)
 
     def update_completion(self, task_id, completed):
         self.app.change_task(task_id, {"completed": int(completed)})
