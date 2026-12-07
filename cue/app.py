@@ -20,7 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from . import APP_ID, VERSION, online_accounts
 from .providers import CalDAV, Microsoft, SyncError, SyncStopped, microsoft_sign_in
 from .recurrence import RepeatError
-from .store import LIST_COLORS, Store, new_id
+from .store import DEFAULT_DUE_NOTIFICATION_TIME, LIST_COLORS, Store, new_id
 from .sync import check_microsoft_access, clear_secret, make_provider, save_secret
 from .sync import sync_account, sync_accounts, sync_retry_at, verify_migration
 from .sync_log import LOG, configure_sync_log, log_unexpected
@@ -246,16 +246,17 @@ class Application(Adw.Application):
             self.window.theme_changed(manager)
 
     def tick(self):
-        active = {item["id"] for item in self.store.active_reminders()}
+        now = datetime.now(timezone.utc)
+        active = {item["id"] for item in self.store.active_reminders(now=now)}
         for task_id in self.notification_ids - active:
             self.withdraw_notification(task_id)
-        tasks = [] if self.sample_dir else self.store.due_reminders()
+        tasks = [] if self.sample_dir else self.store.due_reminders(now=now)
         for task in tasks:
             task_id = task["id"]
             notice = Gio.Notification.new(task["title"])
             notice.set_icon(Gio.ThemedIcon.new(APP_ID))
             lists = {item["id"]: item["name"] for item in self.store.lists()}
-            due = datetime.fromisoformat(task["snoozed_until"] or task["reminder"]).astimezone()
+            due = datetime.fromisoformat(task["notification_at"]).astimezone()
             notice.set_body(f"{lists.get(task['list_id'], 'Cue')} · Reminder at {due.strftime('%H:%M')}")
             target = GLib.Variant("s", task_id)
             notice.set_default_action_and_target("app.open-task", target)
@@ -584,6 +585,20 @@ class Application(Adw.Application):
                            self.set_task_display(setting, row.get_active()))
             unscheduled.add(option)
         page.add(unscheduled)
+        notifications = Adw.PreferencesGroup(title="Notifications")
+        due_notice = Adw.SwitchRow(title="Notify on the Due Date",
+                                   subtitle="Notify when a dated task has no reminder of its own.",
+                                   active=self.store.setting("notify-on-due-date", False))
+        due_notice.connect("notify::active", lambda row, _: self.set_due_notifications(row.get_active()))
+        notifications.add(due_notice)
+        notice_time = Adw.EntryRow(
+            title="Due Date Notification Time (HH:MM)", show_apply_button=True,
+            text=self.store.setting("due-date-notification-time", DEFAULT_DUE_NOTIFICATION_TIME),
+        )
+        notice_time.connect("apply", self.save_due_notification_time)
+        notice_time.connect("entry-activated", self.save_due_notification_time)
+        notifications.add(notice_time)
+        page.add(notifications)
         running = Adw.PreferencesGroup(title="Background")
         keep = Adw.SwitchRow(title="Keep Running After Closing the Window",
                              subtitle="Continue syncing and delivering reminders.",
@@ -637,6 +652,22 @@ class Application(Adw.Application):
         self.store.set_setting(setting, enabled)
         if self.window:
             self.window.render_tasks()
+
+    def set_due_notifications(self, enabled):
+        self.store.set_setting("notify-on-due-date", enabled)
+        self.tick()
+
+    def save_due_notification_time(self, row):
+        try:
+            time = datetime.strptime(row.get_text().strip(), "%H:%M").strftime("%H:%M")
+        except ValueError:
+            row.add_css_class("error")
+            self.notify("Enter a notification time in HH:MM format.")
+            return
+        self.store.set_setting("due-date-notification-time", time)
+        row.remove_css_class("error")
+        row.set_text(time)
+        self.tick()
 
     def set_background(self, value, login):
         self.store.set_setting("background", value)

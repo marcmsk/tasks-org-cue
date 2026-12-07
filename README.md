@@ -54,6 +54,10 @@ current session. Notifications open their task and support completing or snoozin
 it for ten minutes. Reminders that become due while the session is suspended
 are checked when it resumes.
 
+Under **Preferences → Notifications**, enable **Notify on the Due Date**
+to notify at a chosen local time for tasks without an explicit reminder.
+Cue checks for these notifications on the task's due date.
+
 In Task Details, pick a reminder date and use the clock button to choose the
 hour and minute, or type the time directly. Use **Add a subtask…** to create a
 subtask. You can check it off under its parent or open it to edit it.

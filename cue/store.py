@@ -2,7 +2,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat_rule, next_occur
 FIELDS = ("title", "notes", "due", "reminder", "priority", "completed", "recurrence")
 RELATIONS = ("relation_uid", "parent_uid")
 LIST_COLORS = ("Blue", "Green", "Purple", "Orange", "Light Blue", "Red", "Teal", "Gray")
+DEFAULT_DUE_NOTIFICATION_TIME = "09:00"
 TASK_BRANCH = """WITH RECURSIVE branch(id) AS (
     SELECT id FROM tasks WHERE id=?
     UNION
@@ -323,7 +324,8 @@ class Store:
                     updates.update(completed=0, due=next_due, reminder=shift_reminder(reminder, days))
             if "completed" in updates:
                 updates["completed_at"] = utc_now() if updates["completed"] else None
-            if "reminder" in updates or "completed" in updates:
+            if ("reminder" in updates or "completed" in updates
+                    or ("due" in updates and due != current["due"] and not current["reminder"])):
                 updates.update(notified_for=None, snoozed_until=None)
             fields = ", ".join(f"{key}=?" for key in updates)
             db.execute(f"""UPDATE tasks SET {fields}, revision=revision+1, sync_error=NULL,
@@ -446,7 +448,8 @@ class Store:
                 values = [remote.get(field) for field in FIELDS]
                 relations = [remote.get(field) for field in RELATIONS]
                 if prior:
-                    same_reminder = prior["reminder"] == remote["reminder"] and not remote["completed"]
+                    same_reminder = (prior["reminder"] == remote["reminder"] and not remote["completed"]
+                                     and (remote["reminder"] or prior["due"] == remote["due"]))
                     db.execute("""UPDATE tasks SET title=?,notes=?,due=?,reminder=?,priority=?,
                         completed=?,recurrence=?,completed_at=?,remote_version=?,raw=?,notified_for=?,snoozed_until=?,
                         relation_uid=?,parent_uid=?
@@ -501,27 +504,46 @@ class Store:
         db.executemany("UPDATE tasks SET parent_id=? WHERE id=?",
                        [(parents[key], key) for key, row in clean.items() if parents[key] != row["parent_id"]])
 
-    def due_reminders(self):
-        now = utc_now()
-        return self.query("""SELECT * FROM tasks WHERE deleted=0 AND completed=0
-            AND COALESCE(snoozed_until, reminder) <= ?
-            AND notified_for IS NOT COALESCE(snoozed_until, reminder)""", (now,))
+    def _reminders(self, *, pending=False, now=None):
+        now = now or datetime.now(timezone.utc)
+        today = now.astimezone().date()
+        due_at = None
+        if self.setting("notify-on-due-date", False):
+            default_time = self.setting("due-date-notification-time", DEFAULT_DUE_NOTIFICATION_TIME)
+            due_at = datetime.combine(today, time.fromisoformat(default_time)).astimezone(timezone.utc)
+        columns = "*" if pending else "id, list_id"
+        unsent = " AND notified_for IS NOT notification_key" if pending else ""
+        return self.query(f"""WITH candidates AS (
+            SELECT tasks.*,
+                COALESCE(snoozed_until, reminder, :due_at) AS notification_at,
+                COALESCE(snoozed_until, reminder, 'due:' || due) AS notification_key
+            FROM tasks WHERE deleted=0 AND completed=0
+                AND (reminder IS NOT NULL OR (:due_at IS NOT NULL AND
+                    (due=:today OR (due<:today AND snoozed_until IS NOT NULL))))
+        ) SELECT {columns} FROM candidates
+            WHERE notification_at<=:now{unsent} ORDER BY notification_at""",
+                          {"due_at": due_at.isoformat(timespec="seconds") if due_at else None,
+                           "today": today.isoformat(),
+                           "now": now.astimezone(timezone.utc).isoformat(timespec="seconds")})
+
+    def due_reminders(self, *, now=None):
+        return self._reminders(pending=True, now=now)
 
     def record_notification(self, task):
-        stamp = task["snoozed_until"] or task["reminder"]
         with self.db() as db:
             db.execute("""UPDATE tasks SET notified_for=? WHERE id=?
-                AND COALESCE(snoozed_until,reminder)=?""", (stamp, task["id"], stamp))
+                AND deleted=0 AND completed=0 AND reminder IS ? AND snoozed_until IS ?
+                AND (reminder IS NOT NULL OR due IS ?)""",
+                       (task["notification_key"], task["id"], task["reminder"],
+                        task["snoozed_until"], task["due"]))
 
     def snooze(self, task_id, until):
         with self.db() as db:
             db.execute("UPDATE tasks SET snoozed_until=?,notified_for=NULL WHERE id=? AND deleted=0",
                        (until, task_id))
 
-    def active_reminders(self):
-        return self.query("""SELECT id, list_id FROM tasks WHERE deleted=0 AND completed=0
-            AND COALESCE(snoozed_until,reminder)<=? ORDER BY COALESCE(snoozed_until,reminder)""",
-                          (utc_now(),))
+    def active_reminders(self, *, now=None):
+        return self._reminders(now=now)
 
     def migration_tasks(self, source_id):
         return self.query("""SELECT tasks.*, lists.name AS list_name FROM tasks

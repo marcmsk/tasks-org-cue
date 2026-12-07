@@ -69,6 +69,54 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(self.store.task(key)["completed_at"])
         self.assertEqual(self.store.due_reminders(), [])
 
+    @local_timezone("Europe/Berlin")
+    def test_due_date_notifications_use_local_time_and_skip_explicit_reminders(self):
+        due = "2026-07-07"
+        dated = self.store.add_task("inbox", "Due today", due)
+        explicit = self.store.add_task("inbox", "Has an explicit reminder", due)
+        self.store.edit_task(explicit, {"reminder": f"{due}T15:00:00+00:00"})
+        self.store.add_task("inbox", "Overdue", "2026-07-06")
+        self.store.add_task("inbox", "Future", "2026-07-08")
+        self.store.add_task("inbox", "Unscheduled")
+        completed = self.store.add_task("inbox", "Completed", due)
+        self.store.edit_task(completed, {"completed": 1})
+        before = datetime.fromisoformat(f"{due}T07:29:59+00:00")
+        at = datetime.fromisoformat(f"{due}T07:30:00+00:00")
+
+        self.assertEqual(self.store.due_reminders(now=at), [])
+        self.store.set_setting("notify-on-due-date", True)
+        self.store.set_setting("due-date-notification-time", "09:30")
+        self.assertEqual(self.store.active_reminders(now=before), [])
+        notice, = self.store.due_reminders(now=at)
+        self.assertEqual(notice["id"], dated)
+        self.assertEqual(notice["notification_at"], at.isoformat())
+        self.assertEqual(self.store.active_reminders(now=at)[0]["id"], dated)
+        self.store.record_notification(notice)
+
+        self.store.set_setting("due-date-notification-time", "08:00")
+        self.assertEqual(self.store.due_reminders(now=at), [])
+        after = datetime.fromisoformat(f"{due}T15:00:00+00:00")
+        self.assertEqual([task["id"] for task in self.store.due_reminders(now=after)], [explicit])
+
+    @local_timezone("UTC")
+    def test_due_date_notification_can_be_snoozed_across_midnight_and_rescheduled(self):
+        self.store.set_setting("notify-on-due-date", True)
+        item = self.store.add_task("inbox", "Due today", "2026-12-07")
+        evening = datetime.fromisoformat("2026-12-07T23:55:00+00:00")
+        self.store.record_notification(self.store.due_reminders(now=evening)[0])
+        snoozed_until = datetime.fromisoformat("2026-12-08T00:05:00+00:00")
+        self.store.snooze(item, snoozed_until.isoformat())
+        self.assertEqual(self.store.active_reminders(now=evening), [])
+        notice, = self.store.due_reminders(now=snoozed_until)
+        self.assertEqual(notice["notification_at"], snoozed_until.isoformat())
+        self.store.record_notification(notice)
+        self.assertEqual(self.store.due_reminders(now=snoozed_until), [])
+
+        self.store.edit_task(item, {"due": "2026-12-08"})
+        self.assertEqual(self.store.active_reminders(now=snoozed_until), [])
+        next_due = datetime.fromisoformat("2026-12-08T09:00:00+00:00")
+        self.assertEqual(self.store.due_reminders(now=next_due)[0]["id"], item)
+
     def test_completing_a_local_repeat_rolls_its_date_and_reminder_forward(self):
         today = date.today()
         reminder = datetime.combine(today, wall_time(9)).astimezone(timezone.utc).isoformat()
