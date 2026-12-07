@@ -340,6 +340,13 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(reopened.lists("ms")[0]["hidden"], 1)
         self.assertEqual(reopened.lists("ms")[0]["favorite"], 1)
 
+    def test_unscheduled_view_inherits_the_previous_section_setting(self):
+        self.store.set_setting("unscheduled-section", True)
+        upgraded = Store(self.store.path)
+        self.assertTrue(upgraded.setting("show-unscheduled-view"))
+        upgraded.set_setting("show-unscheduled-view", False)
+        self.assertFalse(Store(self.store.path).setting("show-unscheduled-view"))
+
     def test_existing_cached_repeats_are_restored_on_upgrade(self):
         self.store.add_account("ms", "microsoft", "Microsoft To Do", "goa:fixture", "")
         self.store.add_account("dav", "tasksorg", "Tasks.org", "https://example.test/dav/", "test")

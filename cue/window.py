@@ -412,6 +412,7 @@ class Window(Adw.ApplicationWindow):
         self.lists_by_id = {item["id"]: item for item in self.lists}
         self.hidden_lists = {item["id"] for item in self.lists if item["hidden"]}
         self.show_hidden = self.app.lookup_action("show-hidden-lists").get_state().get_boolean()
+        self.show_unscheduled = self.store.setting("show-unscheduled-view", False)
         self.cache = self.store.tasks()
         self.tasks_by_id = {task["id"]: task for task in self.cache}
         self.visible_tasks = []
@@ -438,7 +439,10 @@ class Window(Adw.ApplicationWindow):
             children.sort(key=lambda child: (child["sort_order"], child["title"].casefold(), child["id"]))
         list_selected = self.scope in self.lists_by_id and (self.show_hidden or self.scope not in self.hidden_lists)
         tag_selected = isinstance(self.scope, tuple) and self.scope[1] in self.categories.get(self.scope[0], {})
-        if not (list_selected or tag_selected or self.scope in ("today", "upcoming", "all", "date", "reminders")):
+        views = {"today", "upcoming", "all", "date", "reminders"}
+        if self.show_unscheduled:
+            views.add("unscheduled")
+        if not (list_selected or tag_selected or self.scope in views):
             self.scope = "today"
             self.day = date.today()
         if self.task_id and self.task_id not in self.tasks_by_id:
@@ -592,6 +596,8 @@ class Window(Adw.ApplicationWindow):
         reminders_visible = any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
         if self.scope == "reminders" or reminders_visible:
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
+        if self.show_unscheduled:
+            self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", "view-list-bullet-symbolic"))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
         if favorites := [item for item in visible if item["favorite"]]:
             heading = box()
@@ -642,6 +648,9 @@ class Window(Adw.ApplicationWindow):
                 name = self.day.strftime("%A, %d %B")
                 day = self.day.isoformat()
                 current = [task for task in tasks if task["due"] == day]
+            elif self.scope == "unscheduled":
+                name = "Unscheduled"
+                current = [task for task in tasks if not task["due"]]
             elif isinstance(self.scope, tuple):
                 account_id, name = self.scope
                 tagged = self.categories.get(account_id, {}).get(name, set())
@@ -677,24 +686,13 @@ class Window(Adw.ApplicationWindow):
             self.task_groups.append(page)
 
     def task_sections(self, tasks):
-        dated, unscheduled, completed = [], [], []
+        open_tasks, completed = [], []
         for task in tasks:
-            if task["completed"]:
-                completed.append(task)
-            elif task["due"]:
-                dated.append(task)
-            else:
-                unscheduled.append(task)
-        first = self.store.setting("unscheduled-first", True)
-        if first:
-            completed.sort(key=lambda task: bool(task["due"]))
-        if self.store.setting("unscheduled-section", False):
-            groups = [("", dated), ("Unscheduled", unscheduled)]
-            if first:
-                groups.reverse()
-        else:
-            groups = [("", unscheduled + dated if first else dated + unscheduled)]
-        return groups + [("Completed", completed)]
+            (completed if task["completed"] else open_tasks).append(task)
+        if self.store.setting("unscheduled-first", True):
+            for group in (open_tasks, completed):
+                group.sort(key=lambda task: task["due"] is not None)
+        return [("", open_tasks), ("Completed", completed)]
 
     def populate_task_rows(self, rows, tasks, show_list_badge):
         for task in tasks:

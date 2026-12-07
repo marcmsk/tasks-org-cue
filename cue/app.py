@@ -577,8 +577,8 @@ class Application(Adw.Application):
         for key, title, subtitle, default in (
             ("unscheduled-first", "Show Unscheduled Tasks First",
              "Place tasks without a due date before dated tasks.", True),
-            ("unscheduled-section", "Separate Unscheduled Section",
-             "Give open tasks without a due date their own heading.", False),
+            ("show-unscheduled-view", "Show Unscheduled View",
+             "Add a sidebar view for tasks without a due date.", False),
         ):
             option = Adw.SwitchRow(title=title, subtitle=subtitle, active=self.store.setting(key, default))
             option.connect("notify::active", lambda row, _, setting=key:
@@ -651,7 +651,7 @@ class Application(Adw.Application):
     def set_task_display(self, setting, enabled):
         self.store.set_setting(setting, enabled)
         if self.window:
-            self.window.render_tasks()
+            self.window.refresh()
 
     def set_due_notifications(self, enabled):
         self.store.set_setting("notify-on-due-date", enabled)

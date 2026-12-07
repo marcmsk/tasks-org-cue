@@ -76,6 +76,8 @@ class Store:
             """)
             # Old Cue installations already have a tasks table.
             db.execute("BEGIN IMMEDIATE")
+            db.execute("""INSERT OR IGNORE INTO settings (key, value)
+                SELECT 'show-unscheduled-view', value FROM settings WHERE key='unscheduled-section'""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
             for name, definition in (
                 ("parent_id", "TEXT REFERENCES tasks(id) ON DELETE SET NULL"),
