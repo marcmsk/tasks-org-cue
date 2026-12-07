@@ -86,19 +86,20 @@ CSS = """
 .cue-calendar-day.cue-selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
 .cue-calendar-day.cue-today.cue-selected { background: transparent; }
 .cue-calendar-day .cue-today-marker {
-    background: #d1d1d5; color: #252527;
+    background: var(--cue-list-color, #d1d1d5); color: #252527;
     min-width: 32px; min-height: 32px; border-radius: 16px;
 }
-.cue-dark .cue-calendar-day .cue-today-marker { background: #a4a4aa; }
+.cue-dark .cue-calendar-day .cue-today-marker { background: var(--cue-list-color, #a4a4aa); }
 .cue-calendar-day.cue-selected .cue-today-marker {
     background: var(--accent-bg-color); color: var(--accent-fg-color);
 }
-.cue-calendar-day.cue-today:not(.cue-selected) .cue-workload { color: #44444a; }
-.cue-calendar-day:not(.cue-today) .cue-workload { opacity: .38; }
+.cue-calendar-day.cue-today:not(.cue-selected) .cue-workload { color: #36363a; }
+.cue-calendar-day:not(.cue-today):not(.cue-selected) .cue-workload { opacity: .38; }
 .cue-calendar-day.cue-past:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .40; }
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
 .cue-sidebar-heading { min-height: 34px; }
+.cue-sidebar-heading label { font-size: .88em; font-weight: 600; }
 .cue-sidebar-list { border-radius: 8px; }
 .cue-sidebar-list.cue-sidebar-hover { background: color-mix(in srgb, currentColor 8%, transparent); }
 .cue-sidebar-row.cue-scope-selected, .cue-sidebar-list.cue-scope-selected {
@@ -108,6 +109,7 @@ CSS = """
 .cue-sidebar-list.cue-scope-selected > button.cue-sidebar-row { background: transparent; }
 button.cue-sidebar-control, menubutton.cue-sidebar-control > button { opacity: 0; }
 .cue-sidebar-control, .cue-sidebar-control > button { min-width: 24px; min-height: 26px; padding: 0 3px; }
+.cue-sidebar-control image { -gtk-icon-size: 13px; }
 .cue-account-name-fade {
     background-image: linear-gradient(to right, alpha(var(--cue-sidebar-color), 0), var(--cue-sidebar-color));
 }
@@ -152,6 +154,7 @@ class MiniCalendar(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.month = date.today().replace(day=1)
         self.selection = date.today()
+        self.list_color = None
         self.changed = changed
         self.tasks = []
         toolbar = box(spacing=4)
@@ -171,8 +174,9 @@ class MiniCalendar(Gtk.Box):
             self.month = date(year, month + 1, 1)
             self.render()
 
-    def select(self, day):
+    def select(self, day, *, list_color=None):
         self.selection = day
+        self.list_color = list_color
         if day:
             self.month = day.replace(day=1)
         self.render()
@@ -215,6 +219,8 @@ class MiniCalendar(Gtk.Box):
                 overlay = Gtk.Overlay(child=numeral)
                 if is_today:
                     overlay.add_css_class("cue-today-marker")
+                    if self.list_color is not None:
+                        overlay.add_css_class(f"cue-c{self.list_color}")
                     overlay.set_halign(Gtk.Align.CENTER)
                     overlay.set_valign(Gtk.Align.CENTER)
                 if remaining:
@@ -455,7 +461,8 @@ class Window(Adw.ApplicationWindow):
             self.editor_update(self.tasks_by_id[self.task_id])
         self.day_stamp = date.today()
         self.calendar.tasks = self.visible_tasks
-        self.calendar.select(self.day)
+        current_list = self.lists_by_id.get(self.scope)
+        self.calendar.select(self.day, list_color=current_list["color"] if current_list else None)
         self.render_sidebar()
         self.render_tasks()
         self.render_subtasks()
@@ -597,7 +604,7 @@ class Window(Adw.ApplicationWindow):
         if self.scope == "reminders" or reminders_visible:
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
         if self.show_unscheduled:
-            self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", "view-list-bullet-symbolic"))
+            self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", "cue-calendar-off-symbolic"))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
         if favorites := [item for item in visible if item["favorite"]]:
             heading = box()

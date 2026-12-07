@@ -24,6 +24,7 @@ install:
 	fi
 	install -Dm644 data/$(APP_ID).desktop "$(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop"
 	install -Dm644 cue/icons/$(APP_ID).svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg"
+	install -Dm644 cue/icons/cue-calendar-off-symbolic.svg "$(DESTDIR)$(PREFIX)/share/cue/cue/icons/cue-calendar-off-symbolic.svg"
 	install -Dm644 data/TASKS-ORG-LICENSE.txt "$(DESTDIR)$(PREFIX)/share/licenses/cue/TASKS-ORG-LICENSE.txt"
 	install -d "$(DESTDIR)$(PREFIX)/share/dbus-1/services"
 	sed 's|@PREFIX@|$(PREFIX)|g' data/$(APP_ID).service.in > "$(DESTDIR)$(PREFIX)/share/dbus-1/services/$(APP_ID).service"
