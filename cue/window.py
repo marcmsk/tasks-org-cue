@@ -870,11 +870,22 @@ class Window(Adw.ApplicationWindow):
             button.set_label(short_date(stamp))
             popover.popdown()
 
+        def reselect_day(gesture, _count, x, y):
+            # Gtk.Calendar only emits day-selected when its selection changes.
+            cell = calendar_widget.pick(x, y, Gtk.PickFlags.DEFAULT)
+            if (cell and cell.has_css_class("day-number")
+                    and cell.get_state_flags() & Gtk.StateFlags.SELECTED):
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                date_selected(calendar_widget)
+
         def clear_date(*_args):
             button.stamp = None
             button.set_label("Choose")
 
         calendar_widget.connect("day-selected", date_selected)
+        click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", reselect_day)
+        calendar_widget.add_controller(click)
         clear = icon_button("edit-clear-symbolic", f"Clear {title.lower()}", clear_date)
         clear.set_valign(Gtk.Align.CENTER)
         row.add_suffix(button)
