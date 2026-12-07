@@ -105,7 +105,7 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
 .cue-c0 { --cue-list-color: #62a0ea; } .cue-c1 { --cue-list-color: #8ff0a4; }
 .cue-c2 { --cue-list-color: #c061cb; } .cue-c3 { --cue-list-color: #ffbe6f; }
 .cue-c4 { --cue-list-color: #99c1f1; } .cue-c5 { --cue-list-color: #e66c70; }
-.cue-c6 { --cue-list-color: #38adad; } .cue-c7 { --cue-list-color: #949390; }
+.cue-c6 { --cue-list-color: #38adad; } .cue-c7, .cue-list-local { --cue-list-color: #949390; }
 .cue-list-dot {
     background-color: var(--cue-list-color, #62a0ea);
     min-width: 10px; min-height: 10px; margin: 0 3px; border-radius: 5px;
@@ -744,13 +744,15 @@ class Window(Adw.ApplicationWindow):
             line.append(label(tone.title(), "caption", "cue-priority", f"cue-priority-{tone}",
                               valign=Gtk.Align.CENTER, tooltip_text=f"{tone.title()} priority"))
         if show_list_badge:
-            badge = box(spacing=5, valign=Gtk.Align.CENTER, tooltip_text=task["list_name"])
+            local = task["account_id"] is None
+            list_name = task["list_name"]
+            badge = box(spacing=5, valign=Gtk.Align.CENTER, tooltip_text=f"Local · {list_name}" if local else list_name)
             badge.add_css_class("cue-list-badge")
-            badge.add_css_class(f"cue-c{task['list_color']}")
+            badge.add_css_class("cue-list-local" if local else f"cue-c{task['list_color']}")
             dot = Gtk.Box(valign=Gtk.Align.CENTER)
             dot.add_css_class("cue-list-dot")
             badge.append(dot)
-            badge.append(label(task["list_name"], "caption", single_line_mode=True,
+            badge.append(label("Local" if local else list_name, "caption", single_line_mode=True,
                                max_width_chars=16, ellipsize=Pango.EllipsizeMode.END))
             line.append(badge)
         line.append(Gtk.Image(icon_name="go-next-symbolic"))
