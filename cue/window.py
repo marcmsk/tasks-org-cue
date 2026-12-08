@@ -142,6 +142,7 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
     --cue-overdue-tint: color-mix(in srgb, var(--warning-color, #955a08) 12%, transparent);
     background-image: linear-gradient(var(--cue-overdue-tint), var(--cue-overdue-tint));
 }
+.cue-task-due-today { color: color-mix(in srgb, var(--warning-color, #955a08) 65%, var(--window-fg-color)); }
 .cue-task-row.cue-task-selected { background: color-mix(in srgb, var(--accent-bg-color) 33%, transparent); }
 .cue-task-row.cue-subtask-drop-before { box-shadow: inset 0 2px var(--accent-bg-color); }
 .cue-task-row.cue-subtask-drop-after { box-shadow: inset 0 -2px var(--accent-bg-color); }
@@ -795,19 +796,29 @@ class Window(Adw.ApplicationWindow):
         words.append(title)
         parts = []
         if not nested and (parent := self.tasks_by_id.get(task["parent_id"])):
-            parts.append(GLib.markup_escape_text(" ".join(parent["title"].split())))
+            parts.append(" ".join(parent["title"].split()))
         children = self.children.get(task["id"])
         if children:
             checked = sum(child["completed"] for child in children)
             parts.append(f"{checked}/{len(children)} subtasks")
-        if due:
-            due_text = GLib.markup_escape_text(short_date(due))
-            parts.append(f"<b>{due_text}</b>" if due == today and not task["completed"] else due_text)
-        if task["reminder"]:
-            parts.append(local_time(task["reminder"]).strftime("%H:%M"))
-        if parts:
-            words.append(label(" · ".join(parts), "caption", "dim-label", use_markup=True,
-                               single_line_mode=True, ellipsize=Pango.EllipsizeMode.END))
+        reminder = local_time(task["reminder"]).strftime("%H:%M") if task["reminder"] else None
+        if due == today and not task["completed"]:
+            metadata = box()
+            if parts:
+                metadata.append(label(" · ".join(parts) + " · ", "caption", "dim-label",
+                                      single_line_mode=True, ellipsize=Pango.EllipsizeMode.END))
+            metadata.append(label("Today", "caption", "cue-task-due-today"))
+            if reminder:
+                metadata.append(label(" · " + reminder, "caption", "dim-label"))
+            words.append(metadata)
+        else:
+            if due:
+                parts.append(short_date(due))
+            if reminder:
+                parts.append(reminder)
+            if parts:
+                words.append(label(" · ".join(parts), "caption", "dim-label", single_line_mode=True,
+                                   ellipsize=Pango.EllipsizeMode.END))
         line.append(words)
         if task["sync_error"]:
             line.append(Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text=task["sync_error"]))
