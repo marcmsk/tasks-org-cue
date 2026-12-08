@@ -191,6 +191,8 @@ accounts and an installed desktop session to verify.
 - The clickable header sync indicator opens **Sync Status** and shows a warning
   when sync needs attention. Cue keeps a rotating sync log, with optional debug
   logging in **Preferences → Sync Diagnostics**.
+- Sync spinners remain animated across live progress updates. Cue also repairs
+  private file permissions for its local task database and sync logs at startup.
 - Microsoft To Do date edits can sync across unrelated server changes.
   **Sync Status** lets you review deletions blocked by a changed server copy.
   Cue preserves an explicit **Medium** priority on this device when Microsoft

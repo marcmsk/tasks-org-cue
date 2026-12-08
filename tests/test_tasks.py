@@ -1,7 +1,8 @@
 import sqlite3
+import stat
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time as wall_time, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -16,6 +17,8 @@ from cue.providers import parse_ical, render_ical
 from cue.recurrence import GRAPH_CUSTOM, WEEKDAYS, graph_repeat, next_occurrence
 from cue.store import Store
 from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
+from cue.sync_log import LOG, PrivateLogHandler, configure_sync_log
+from cue.window import set_spinner_active
 
 
 ICS = """BEGIN:VCALENDAR
@@ -55,6 +58,49 @@ class StoreTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = Store(Path(self.tmp.name) / "tasks.sqlite3")
+
+    def test_existing_database_permissions_are_repaired(self):
+        self.store.path.chmod(0o666)
+
+        Store(self.store.path)
+
+        self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
+
+    def test_spinner_state_is_only_changed_at_activity_boundaries(self):
+        spinner = Mock()
+        spinner.get_spinning.return_value = True
+
+        set_spinner_active(spinner, True)
+        spinner.set_spinning.assert_not_called()
+
+        set_spinner_active(spinner, False)
+        spinner.set_spinning.assert_called_once_with(False)
+
+    def test_sync_logs_are_private_and_can_move_to_a_new_directory(self):
+        first = Path(self.tmp.name) / "first"
+        second = Path(self.tmp.name) / "second"
+        first.mkdir()
+        second.mkdir()
+        old_log = first / "sync.log"
+        old_log.write_text("existing\n", encoding="utf-8")
+        old_log.chmod(0o666)
+
+        try:
+            self.assertEqual(configure_sync_log(False, directory=first), old_log)
+            self.assertEqual(stat.S_IMODE(old_log.stat().st_mode), 0o600)
+            old_handler = next(handler for handler in LOG.handlers if isinstance(handler, PrivateLogHandler))
+
+            new_log = configure_sync_log(True, directory=second)
+            new_handler = next(handler for handler in LOG.handlers if isinstance(handler, PrivateLogHandler))
+            self.assertEqual(new_log, second / "sync.log")
+            self.assertIsNot(old_handler, new_handler)
+            self.assertIsNone(old_handler.stream)
+            self.assertEqual(stat.S_IMODE(new_log.stat().st_mode), 0o600)
+        finally:
+            for handler in tuple(LOG.handlers):
+                if isinstance(handler, PrivateLogHandler):
+                    LOG.removeHandler(handler)
+                    handler.close()
 
     def test_deleting_a_list_removes_its_tasks_and_does_not_restore_the_inbox(self):
         parent = self.store.add_task("inbox", "Inbox parent")
@@ -324,20 +370,20 @@ class StoreTest(unittest.TestCase):
 
     def test_subtask_schema_upgrade_preserves_tasks(self):
         separate = Path(self.tmp.name) / "legacy.sqlite3"
-        with sqlite3.connect(separate) as db:
+        with closing(sqlite3.connect(separate)) as db, db:
             db.executescript("""CREATE TABLE tasks (
                 id TEXT PRIMARY KEY, list_id TEXT, title TEXT, due TEXT
             );
             INSERT INTO tasks VALUES ('original', 'inbox', 'An existing task', NULL);""")
         for _startup in range(2):
             Store(separate)
-        with sqlite3.connect(separate) as db:
+        with closing(sqlite3.connect(separate)) as db, db:
             self.assertEqual(db.execute("SELECT title,parent_id FROM tasks").fetchall(),
                              [("An existing task", None)])
 
     def test_list_preferences_survive_upgrade_and_sync(self):
         legacy = Path(self.tmp.name) / "legacy-lists.sqlite3"
-        with sqlite3.connect(legacy) as db:
+        with closing(sqlite3.connect(legacy)) as db, db:
             db.executescript("""CREATE TABLE lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, account_id TEXT,
                 color INTEGER NOT NULL DEFAULT 0, remote_id TEXT, migration_key TEXT UNIQUE,
                 UNIQUE(account_id, remote_id));
@@ -907,6 +953,9 @@ class ProviderTest(unittest.TestCase):
         provider = CalDAV("https://example.test/dav/", "user", "test")
         with self.assertRaises(SyncError):
             provider.url("https://other.example.test/dav/")
+        for endpoint in ("https://user@example.test/dav/", "https://:password@example.test/dav/"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(SyncError, "valid server URL"):
+                CalDAV(endpoint, "user", "test")
         current = dict(task(), remote_version='"2"')
         with self.assertRaisesRegex(SyncError, "server copy changed"):
             provider.write("https://example.test/tasks/", dict(task(), deleted=0), current)

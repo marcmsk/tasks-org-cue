@@ -3,6 +3,10 @@ import json
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
@@ -38,6 +42,16 @@ def icon_button(icon, description, fn=None):
     if fn:
         button.connect("clicked", fn)
     return button
+
+
+def set_spinner_active(spinner, active):
+    """Change spinner state only at activity boundaries.
+
+    Reapplying ``spinning=True`` on every progress notification can restart the
+    GTK animation often enough to make it appear stationary.
+    """
+    if spinner.get_spinning() != active:
+        spinner.set_spinning(active)
 
 
 def list_badge(name, color_class):
@@ -381,13 +395,17 @@ class Window(Adw.ApplicationWindow):
         enabled = self.store.setting("show-sync-indicator", True)
         active = enabled and self.app.sync_cancelled is not None
         warning = enabled and not active and self.app.has_sync_issues()
-        self.sync_spinner.set_spinning(active)
-        self.sync_indicator.set_visible(active or warning)
         if active or warning:
-            self.sync_indicator.set_child(self.sync_spinner if active else self.sync_warning)
+            child = self.sync_spinner if active else self.sync_warning
+            if self.sync_indicator.get_child() is not child:
+                # Parent the spinner before starting it so its frame clock is
+                # available from the beginning of the sync.
+                self.sync_indicator.set_child(child)
             status = "Syncing tasks. Open Sync Status" if active else "Sync needs attention. Open Sync Status"
             self.sync_indicator.set_tooltip_text(status)
             self.sync_indicator.update_property([Gtk.AccessibleProperty.LABEL], [status])
+        set_spinner_active(self.sync_spinner, active)
+        self.sync_indicator.set_visible(active or warning)
 
     def sidebar_size_changed(self, split, _prop):
         split.set_show_sidebar(not split.get_collapsed())

@@ -79,7 +79,8 @@ def request(method, url, headers=None, body=None):
 
 def origin(url):
     parts = urlsplit(url)
-    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.fragment:
+    if (parts.scheme not in ("https", "http") or not parts.hostname
+            or parts.username is not None or parts.password is not None or parts.fragment):
         raise SyncError("Enter a valid server URL.")
     if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
         raise SyncError("Use HTTPS for CalDAV accounts.")
@@ -631,13 +632,18 @@ def microsoft_sign_in(client_id, open_browser, cancelled):
         def do_GET(self):
             path = urlsplit(self.path)
             query = parse_qs(path.query)
-            if path.path != "/" or query.get("state") != [state]:
+            returned_state = query.get("state", [])
+            if (path.path != "/" or len(returned_state) != 1
+                    or not secrets.compare_digest(returned_state[0], state)):
                 self.send_error(404)
                 return
             result.update(query)
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(b"Return to Cue to finish signing in.")
 

@@ -34,12 +34,20 @@ class Store:
         state = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         self.path = Path(path) if path else state / "cue/tasks.sqlite3"
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if path is None:
+            # The default directory contains task titles, notes, and cached
+            # provider responses, so it must remain private even if an older
+            # installation created it with a permissive umask.
+            self.path.parent.chmod(0o700)
         try:
             descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             pass
         else:
             os.close(descriptor)
+        # mkdir/open modes are filtered by the umask and do not repair an
+        # existing file. Enforce the intended mode on every startup.
+        self.path.chmod(0o600)
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS settings (

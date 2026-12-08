@@ -3,7 +3,7 @@ from datetime import datetime
 from gi.repository import Adw, GLib, Gtk
 
 from .sync import sync_retry_at
-from .window import box, label, margins, scrolled
+from .window import box, label, margins, scrolled, set_spinner_active
 
 
 class SyncStatusDialog(Adw.Dialog):
@@ -58,7 +58,7 @@ class SyncStatusDialog(Adw.Dialog):
         active = app.sync_cancelled
         stopping = active is not None and active.is_set()
         self.spinner.set_visible(active is not None)
-        self.spinner.set_spinning(active is not None)
+        set_spinner_active(self.spinner, active is not None)
         self.start.set_sensitive(bool(accounts) and not app.busy)
         self.stop.set_sensitive(not stopping and bool(active or app.retry_source))
 
