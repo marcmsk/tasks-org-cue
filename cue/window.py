@@ -137,8 +137,9 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
 .cue-priority-medium { color: var(--warning-color, #955a08); }
 .cue-priority-low { color: var(--accent-color, #1a5fb4); }
 .cue-task-row { padding: 8px; }
-.cue-task-row.cue-task-due {
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color, #e5a50a) 42%, transparent);
+.cue-task-row.cue-task-overdue {
+    --cue-overdue-tint: color-mix(in srgb, var(--warning-color, #955a08) 12%, transparent);
+    background-image: linear-gradient(var(--cue-overdue-tint), var(--cue-overdue-tint));
 }
 .cue-task-row.cue-task-selected { background: color-mix(in srgb, var(--accent-bg-color) 33%, transparent); }
 .cue-task-row.cue-subtask-drop-before { box-shadow: inset 0 2px var(--accent-bg-color); }
@@ -755,8 +756,8 @@ class Window(Adw.ApplicationWindow):
         row = Gtk.ListBoxRow()
         row.task_id = task["id"]
         row.add_css_class("cue-task-row")
-        if not task["completed"] and task["due"] and task["due"] <= date.today().isoformat():
-            row.add_css_class("cue-task-due")
+        if not task["completed"] and task["due"] and task["due"] < date.today().isoformat():
+            row.add_css_class("cue-task-overdue")
         line = box(spacing=8)
         if nested:
             line.append(Gtk.Image(icon_name="list-drag-handle-symbolic", tooltip_text="Drag to reorder"))
