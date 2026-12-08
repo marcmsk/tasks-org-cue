@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import secrets
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from time import monotonic
@@ -547,7 +547,9 @@ def graph_due_date(data):
     value = graph_timestamp(data)
     if value is None:
         return None
-    if value.tzinfo and len(data["dateTime"]) > 10:
+    # Graph returns both midnight calendar dates and local deadlines expressed
+    # as UTC timestamps. Only the latter need conversion to the local day.
+    if value.tzinfo and value.time() != time.min:
         value = value.astimezone()
     return value.date().isoformat()
 
@@ -594,8 +596,7 @@ def graph_fields(task):
         result["body"] = {"contentType": "text", "content": task["notes"]}
     if task["due"] != base.get("due"):
         due = task["due"]
-        utc = datetime.fromisoformat(due).astimezone(timezone.utc).replace(tzinfo=None) if due else None
-        result["dueDateTime"] = {"dateTime": utc.isoformat(timespec="seconds"), "timeZone": "UTC"} if utc else None
+        result["dueDateTime"] = {"dateTime": due + "T00:00:00", "timeZone": "UTC"} if due else None
     repeat = task.get("recurrence")
     if repeat != base.get("recurrence") or (repeat and repeat != GRAPH_CUSTOM and task["due"] != base.get("due")):
         result["recurrence"] = graph_repeat(repeat, task["due"])

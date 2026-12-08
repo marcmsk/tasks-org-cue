@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .providers import SyncError, caldav_repeat_start, graph_due_date, parse_ical
+from .providers import SyncError, caldav_repeat_start, graph_due_date, graph_timestamp, parse_ical
 from .recurrence import GRAPH_CUSTOM, RepeatError, graph_repeat_rule, next_occurrence, repeat_due, repeat_pattern, shift_reminder
 
 
@@ -108,9 +108,12 @@ class Store:
 
     @staticmethod
     def update_cached_microsoft_due_dates(db):
-        migration = "microsoft-local-due-dates-v1"
+        migration = "microsoft-mixed-due-dates-v3"
         if db.execute("SELECT 1 FROM settings WHERE key=?", (migration,)).fetchone():
             return
+        due_date_versions = {row["key"] for row in db.execute("""SELECT key FROM settings
+            WHERE key IN ('microsoft-local-due-dates-v1', 'microsoft-date-only-due-dates-v2')""")}
+        used_local_dates = due_date_versions == {"microsoft-local-due-dates-v1"}
         rows = db.execute("""SELECT tasks.id, tasks.raw, tasks.due, tasks.dirty, tasks.recurrence FROM tasks
             JOIN lists ON lists.id=tasks.list_id JOIN accounts ON accounts.id=lists.account_id
             WHERE accounts.kind='microsoft' AND tasks.deleted=0 AND tasks.raw IS NOT NULL AND tasks.due IS NOT NULL""")
@@ -120,17 +123,21 @@ class Store:
             except ValueError:
                 continue
             original = raw.get("dueDateTime") if isinstance(raw, dict) else None
-            if not isinstance(original, dict) or not isinstance(stamp := original.get("dateTime"), str):
-                continue
-            # Pending edits use the former UTC date as their baseline. Keep changes the user made to it.
-            if task["dirty"] and task["due"] != stamp[:10]:
-                continue
             due = graph_due_date(original)
-            if due and due != task["due"]:
-                rule = task["recurrence"]
-                if not task["dirty"] or rule == graph_repeat_rule(raw.get("recurrence"), task["due"]):
-                    rule = graph_repeat_rule(raw.get("recurrence"), due)
-                db.execute("UPDATE tasks SET due=?, recurrence=? WHERE id=?", (due, rule, task["id"]))
+            if not due or due == task["due"]:
+                continue
+            if task["dirty"]:
+                # Only migrate a pending task's date if it still matches the
+                # server date as interpreted by the version that cached it.
+                value = graph_timestamp(original)
+                if used_local_dates and value.tzinfo and len(original["dateTime"]) > 10:
+                    value = value.astimezone()
+                if task["due"] != value.date().isoformat():
+                    continue
+            rule = task["recurrence"]
+            if not task["dirty"] or rule == graph_repeat_rule(raw.get("recurrence"), task["due"]):
+                rule = graph_repeat_rule(raw.get("recurrence"), due)
+            db.execute("UPDATE tasks SET due=?, recurrence=? WHERE id=?", (due, rule, task["id"]))
         db.execute("INSERT INTO settings (key, value) VALUES (?, 'true')", (migration,))
 
     @staticmethod
