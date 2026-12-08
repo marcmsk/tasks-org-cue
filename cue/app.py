@@ -573,18 +573,20 @@ class Application(Adw.Application):
         general.add(indicator)
         indicator.connect("notify::active", lambda row, _: self.set_sync_indicator(row.get_active()))
         page.add(general)
-        unscheduled = Adw.PreferencesGroup(title="Unscheduled Tasks")
+        task_views = Adw.PreferencesGroup(title="Task Views")
         for key, title, subtitle, default in (
             ("unscheduled-first", "Show Unscheduled Tasks First",
              "Place tasks without a due date before dated tasks.", True),
+            ("show-overdue-view", "Show Overdue View",
+             "Add a sidebar view for overdue tasks.", False),
             ("show-unscheduled-view", "Show Unscheduled View",
              "Add a sidebar view for tasks without a due date.", False),
         ):
             option = Adw.SwitchRow(title=title, subtitle=subtitle, active=self.store.setting(key, default))
             option.connect("notify::active", lambda row, _, setting=key:
                            self.set_task_display(setting, row.get_active()))
-            unscheduled.add(option)
-        page.add(unscheduled)
+            task_views.add(option)
+        page.add(task_views)
         notifications = Adw.PreferencesGroup(title="Notifications")
         due_notice = Adw.SwitchRow(title="Notify on the Due Date",
                                    subtitle="Notify when a dated task has no reminder of its own.",

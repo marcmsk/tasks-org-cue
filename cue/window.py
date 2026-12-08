@@ -8,6 +8,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 from .recurrence import DAY_CODES, FREQUENCIES, REPEAT_CHOICES, RepeatPattern, repeat_description, repeat_pattern
 
 
+OVERDUE_ICON = "appointment-missed-symbolic"
 UNSCHEDULED_ICON = "cue-calendar-off-symbolic"
 
 
@@ -425,6 +426,7 @@ class Window(Adw.ApplicationWindow):
         self.lists_by_id = {item["id"]: item for item in self.lists}
         self.hidden_lists = {item["id"] for item in self.lists if item["hidden"]}
         self.show_hidden = self.app.lookup_action("show-hidden-lists").get_state().get_boolean()
+        self.show_overdue = self.store.setting("show-overdue-view", False)
         self.show_unscheduled = self.store.setting("show-unscheduled-view", False)
         self.cache = self.store.tasks()
         self.tasks_by_id = {task["id"]: task for task in self.cache}
@@ -453,6 +455,8 @@ class Window(Adw.ApplicationWindow):
         list_selected = self.scope in self.lists_by_id and (self.show_hidden or self.scope not in self.hidden_lists)
         tag_selected = isinstance(self.scope, tuple) and self.scope[1] in self.categories.get(self.scope[0], {})
         views = {"today", "upcoming", "all", "date", "reminders"}
+        if self.show_overdue:
+            views.add("overdue")
         if self.show_unscheduled:
             views.add("unscheduled")
         if not (list_selected or tag_selected or self.scope in views):
@@ -610,6 +614,8 @@ class Window(Adw.ApplicationWindow):
         reminders_visible = any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
         if self.scope == "reminders" or reminders_visible:
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
+        if self.show_overdue:
+            self.navigation.append(self.sidebar_row("Overdue", "overdue", OVERDUE_ICON))
         if self.show_unscheduled:
             self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", UNSCHEDULED_ICON))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
@@ -633,7 +639,8 @@ class Window(Adw.ApplicationWindow):
 
     def render_tasks(self):
         empty(self.task_groups)
-        self.quick_bar.set_visible(not isinstance(self.scope, tuple))
+        can_add = self.scope != "overdue" and not isinstance(self.scope, tuple)
+        self.quick_bar.set_visible(can_add)
         today = date.today().isoformat()
         needle = " ".join(self.search.get_text().casefold().split())
         current_list = self.lists_by_id.get(self.scope)
@@ -641,12 +648,16 @@ class Window(Adw.ApplicationWindow):
         if needle:
             tasks = [task for task in tasks if needle in " ".join((task["title"] + " " + task["notes"]).casefold().split())]
         show_list_badge = current_list is None
-        if self.scope == "today":
-            name, groups = "Today", [
-                ("Overdue", [t for t in tasks if t["due"] and t["due"] < today and not t["completed"]]),
-                ("Due Today", [t for t in tasks if t["due"] == today and not t["completed"]]),
-                ("Completed", [t for t in tasks if t["due"] == today and t["completed"]]),
-            ]
+        if self.scope in ("today", "overdue"):
+            overdue = [t for t in tasks if t["due"] and t["due"] < today and not t["completed"]]
+            if self.scope == "overdue":
+                name, groups = "Overdue", [("", overdue)]
+            else:
+                name, groups = "Today", [
+                    ("Overdue", overdue),
+                    ("Due Today", [t for t in tasks if t["due"] == today and not t["completed"]]),
+                    ("Completed", [t for t in tasks if t["due"] == today and t["completed"]]),
+                ]
         elif self.scope == "upcoming":
             name, groups = "Upcoming", []
             index = {}
@@ -694,9 +705,10 @@ class Window(Adw.ApplicationWindow):
             if syncing:
                 page = Adw.StatusPage(icon_name="view-refresh-symbolic", title="Syncing tasks…", description=syncing)
             else:
-                page = Adw.StatusPage(icon_name="object-select-symbolic",
-                                      title="No matching tasks" if needle else "No tasks",
-                                      description="" if needle else "Use the field below to add a task.")
+                icon, title = (OVERDUE_ICON, "No overdue tasks") if self.scope == "overdue" else (
+                    "object-select-symbolic", "No tasks")
+                page = Adw.StatusPage(icon_name=icon, title="No matching tasks" if needle else title,
+                                      description="Use the field below to add a task." if can_add and not needle else "")
             page.add_css_class("compact")
             self.task_groups.append(page)
 
