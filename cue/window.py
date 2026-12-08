@@ -672,7 +672,7 @@ class Window(Adw.ApplicationWindow):
                 name = current_list["name"] if current_list else "All Tasks"
                 current = [t for t in tasks if (needle or not t["parent_id"]) and
                            (self.scope == "all" or t["list_id"] == self.scope)]
-            groups = self.task_sections(current)
+            groups = self.task_sections(current, group_due=current_list is not None)
         self.title.set_label(name)
         for heading, items in groups:
             if not items:
@@ -698,14 +698,23 @@ class Window(Adw.ApplicationWindow):
             page.add_css_class("compact")
             self.task_groups.append(page)
 
-    def task_sections(self, tasks):
-        open_tasks, completed = [], []
+    def task_sections(self, tasks, *, group_due=False):
+        open_tasks, overdue, due_today, completed = [], [], [], []
+        today = date.today().isoformat()
         for task in tasks:
-            (completed if task["completed"] else open_tasks).append(task)
+            if task["completed"]:
+                completed.append(task)
+            elif group_due and task["due"] and task["due"] < today:
+                overdue.append(task)
+            elif group_due and task["due"] == today:
+                due_today.append(task)
+            else:
+                open_tasks.append(task)
         if self.store.setting("unscheduled-first", True):
             for group in (open_tasks, completed):
                 group.sort(key=lambda task: task["due"] is not None)
-        return [("", open_tasks), ("Completed", completed)]
+        return ([("Overdue", overdue), ("Due Today", due_today)] if group_due else []) + [
+            ("", open_tasks), ("Completed", completed)]
 
     def populate_task_rows(self, rows, tasks, show_list_badge):
         for task in tasks:
