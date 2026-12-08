@@ -756,7 +756,9 @@ class Window(Adw.ApplicationWindow):
         row = Gtk.ListBoxRow()
         row.task_id = task["id"]
         row.add_css_class("cue-task-row")
-        if not task["completed"] and task["due"] and task["due"] < date.today().isoformat():
+        due = task["due"]
+        today = date.today().isoformat()
+        if not task["completed"] and due and due < today:
             row.add_css_class("cue-task-overdue")
         line = box(spacing=8)
         if nested:
@@ -776,18 +778,19 @@ class Window(Adw.ApplicationWindow):
         words.append(title)
         parts = []
         if not nested and (parent := self.tasks_by_id.get(task["parent_id"])):
-            parts.append(" ".join(parent["title"].split()))
+            parts.append(GLib.markup_escape_text(" ".join(parent["title"].split())))
         children = self.children.get(task["id"])
         if children:
             checked = sum(child["completed"] for child in children)
             parts.append(f"{checked}/{len(children)} subtasks")
-        if task["due"]:
-            parts.append(short_date(task["due"]))
+        if due:
+            due_text = GLib.markup_escape_text(short_date(due))
+            parts.append(f"<b>{due_text}</b>" if due == today and not task["completed"] else due_text)
         if task["reminder"]:
             parts.append(local_time(task["reminder"]).strftime("%H:%M"))
         if parts:
-            words.append(label(" · ".join(parts), "caption", "dim-label", single_line_mode=True,
-                               ellipsize=Pango.EllipsizeMode.END))
+            words.append(label(" · ".join(parts), "caption", "dim-label", use_markup=True,
+                               single_line_mode=True, ellipsize=Pango.EllipsizeMode.END))
         line.append(words)
         if task["sync_error"]:
             line.append(Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text=task["sync_error"]))
