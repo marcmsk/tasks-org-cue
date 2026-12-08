@@ -149,7 +149,7 @@ class Application(Adw.Application):
         self.initialize()
         restoring = self.window is None and self.store.setting("last-task-view") is not None
         window = self.present()
-        if restoring:
+        if restoring or not window.show_reminders:
             return
         reminders = [] if self.sample_dir else [item for item in self.store.active_reminders()
                                                 if item["list_id"] not in window.hidden_lists]
@@ -270,7 +270,7 @@ class Application(Adw.Application):
             if self.window.scope == "today":
                 self.window.day = date.today()
             self.window.refresh()
-        elif self.window and changed:
+        elif self.window and changed and self.window.show_reminders:
             self.window.render_sidebar()
             if self.window.scope == "reminders":
                 self.window.render_tasks()
@@ -577,6 +577,8 @@ class Application(Adw.Application):
         for key, title, subtitle, default in (
             ("unscheduled-first", "Show Unscheduled Tasks First",
              "Place tasks without a due date before dated tasks.", True),
+            ("show-reminders-view", "Show Reminders View",
+             "Show the sidebar view when there are active reminders.", True),
             ("show-overdue-view", "Show Overdue View",
              "Add a sidebar view for overdue tasks.", False),
             ("show-unscheduled-view", "Show Unscheduled View",

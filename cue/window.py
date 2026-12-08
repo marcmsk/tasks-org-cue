@@ -426,6 +426,7 @@ class Window(Adw.ApplicationWindow):
         self.lists_by_id = {item["id"]: item for item in self.lists}
         self.hidden_lists = {item["id"] for item in self.lists if item["hidden"]}
         self.show_hidden = self.app.lookup_action("show-hidden-lists").get_state().get_boolean()
+        self.show_reminders = self.store.setting("show-reminders-view", True)
         self.show_overdue = self.store.setting("show-overdue-view", False)
         self.show_unscheduled = self.store.setting("show-unscheduled-view", False)
         self.cache = self.store.tasks()
@@ -454,7 +455,9 @@ class Window(Adw.ApplicationWindow):
             children.sort(key=lambda child: (child["sort_order"], child["title"].casefold(), child["id"]))
         list_selected = self.scope in self.lists_by_id and (self.show_hidden or self.scope not in self.hidden_lists)
         tag_selected = isinstance(self.scope, tuple) and self.scope[1] in self.categories.get(self.scope[0], {})
-        views = {"today", "upcoming", "all", "date", "reminders"}
+        views = {"today", "upcoming", "all", "date"}
+        if self.show_reminders:
+            views.add("reminders")
         if self.show_overdue:
             views.add("overdue")
         if self.show_unscheduled:
@@ -611,8 +614,10 @@ class Window(Adw.ApplicationWindow):
                                 ("Upcoming", "upcoming", "go-next-symbolic"),
                                 ("All Tasks", "all", "view-list-symbolic")]:
             self.navigation.append(self.sidebar_row(text, key, icon))
-        reminders_visible = any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
-        if self.scope == "reminders" or reminders_visible:
+        if self.show_reminders and (
+            self.scope == "reminders"
+            or any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
+        ):
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
         if self.show_overdue:
             self.navigation.append(self.sidebar_row("Overdue", "overdue", OVERDUE_ICON))

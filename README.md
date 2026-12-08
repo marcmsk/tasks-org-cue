@@ -120,7 +120,7 @@ the field.
 
 Tasks without a due date show a crossed-out calendar. Under
 **Preferences → Task Views**, choose where undated tasks sort and whether to
-show the **Overdue** and **Unscheduled** sidebar views.
+show the **Reminders**, **Overdue**, and **Unscheduled** sidebar views.
 
 Star a list to move it to **Favorites**. Hover over an account heading to
 reveal its sign-in name, the **+** button, and the arrow for collapsing its
