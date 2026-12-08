@@ -550,8 +550,23 @@ class Window(Adw.ApplicationWindow):
         star.set_valign(Gtk.Align.CENTER)
         star.add_css_class("cue-sidebar-control")
         row.append(star)
+
+        context_menu = Gio.Menu()
+        context_menu.append_section(None, menu)
+        delete = Gio.MenuItem.new("Delete List…", None)
+        delete.set_icon(Gio.ThemedIcon.new("edit-delete-symbolic"))
+        delete.set_action_and_target_value("app.delete-list", action_target)
+        destructive = Gio.Menu()
+        destructive.append_item(delete)
+        context_menu.append_section(None, destructive)
+
+        def popup_context(*_args):
+            gear.set_menu_model(context_menu)
+            gear.get_popover().connect("closed", lambda *_: gear.set_menu_model(menu))
+            gear.popup()
+
         click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
-        click.connect("pressed", lambda *_: gear.popup())
+        click.connect("pressed", popup_context)
         button.add_controller(click)
         return row
 

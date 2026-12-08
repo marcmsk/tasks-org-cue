@@ -72,7 +72,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(due);
                 CREATE INDEX IF NOT EXISTS tasks_list ON tasks(list_id);
-                INSERT OR IGNORE INTO lists (id, name) VALUES ('inbox', 'Inbox');
+                INSERT OR IGNORE INTO lists (id, name) SELECT 'inbox', 'Inbox'
+                    WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='inbox-deleted');
             """)
             # Old Cue installations already have a tasks table.
             db.execute("BEGIN IMMEDIATE")
@@ -214,6 +215,18 @@ class Store:
             color = db.execute("SELECT COUNT(*) FROM lists").fetchone()[0] % len(LIST_COLORS)
             db.execute("INSERT INTO lists(id, name, color) VALUES (?,?,?)", (list_id, name, color))
         return list_id
+
+    def list(self, list_id):
+        rows = self.query("SELECT * FROM lists WHERE id=?", (list_id,))
+        return rows[0] if rows else None
+
+    def delete_list(self, list_id):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM tasks WHERE list_id=?", (list_id,))
+            removed = db.execute("DELETE FROM lists WHERE id=?", (list_id,)).rowcount
+            if removed and list_id == "inbox":
+                db.execute("INSERT OR IGNORE INTO settings VALUES ('inbox-deleted', 'true')")
 
     def set_list_color(self, list_id, color):
         if color not in range(len(LIST_COLORS)):

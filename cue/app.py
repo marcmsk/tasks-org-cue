@@ -85,6 +85,7 @@ class Application(Adw.Application):
         self.action("preferences", self.preferences)
         self.action("accounts", self.accounts)
         self.action("new-list", self.new_list)
+        self.action("delete-list", self.delete_list, "s")
         self.action("list-color", self.list_color, "s")
         self.action("toggle-list-hidden", self.toggle_list_hidden, "s")
         self.action("toggle-list-favorite", self.toggle_list_favorite, "s")
@@ -745,6 +746,56 @@ class Application(Adw.Application):
 
         dialog.connect("response", response)
         dialog.present(self.present())
+
+    def delete_list(self, list_id):
+        current = self.store.list(list_id)
+        if current is None or self.window is None:
+            return
+        name = current["name"]
+        location = "from the account and synced devices" if current["account_id"] else "from this device"
+        dialog = Adw.AlertDialog(heading="Delete List?",
+                                 body=f'Type “{name}” to permanently delete the list and all its tasks {location}.')
+        entry = Adw.EntryRow(title="List Name")
+        group = Adw.PreferencesGroup()
+        group.add(entry)
+        dialog.set_extra_child(group)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_enabled("delete", False)
+        entry.connect("changed", lambda row: dialog.set_response_enabled("delete", row.get_text() == name))
+
+        def confirmed(_dialog, response):
+            if response != "delete" or entry.get_text() != name:
+                return
+
+            def remove():
+                latest = self.store.list(list_id)
+                if latest is None:
+                    return
+                if any(latest[key] != current[key] for key in ("name", "account_id", "remote_id")):
+                    raise SyncError("The list changed. Reopen its menu to review the current list.")
+                if account_id := latest["account_id"]:
+                    account = next((item for item in self.store.accounts() if item["id"] == account_id), None)
+                    if account is None or not latest["remote_id"]:
+                        raise SyncError("Cue could not find this list on the account.")
+                    make_provider(account).delete_list(latest["remote_id"])
+                self.store.delete_list(list_id)
+
+            def removed(_result, error):
+                if not self.window:
+                    return
+                if error:
+                    self.account_notice("Couldn’t Delete List", error, (self.window,))
+                else:
+                    self.notify(f'Deleted “{name}”.')
+
+            self.notify("Deleting list…")
+            self.run_job(remove, removed, queue=True)
+
+        dialog.connect("response", confirmed)
+        dialog.present(self.window)
 
     def list_color(self, list_id):
         window = self.present()

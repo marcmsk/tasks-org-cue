@@ -439,6 +439,27 @@ class CalDAV:
             raise
         return href, name
 
+    def delete_list(self, list_url):
+        target = self.url(list_url)
+        try:
+            rows = self.propfind(target, "<d:resourcetype/><c:supported-calendar-component-set/>")
+            if len(rows) != 1 or self.url(rows[0][0], target).rstrip("/") != target.rstrip("/"):
+                raise SyncError("The CalDAV server could not identify this task list.")
+            props = rows[0][1]
+            kind = props.get(DAV + "resourcetype")
+            components = props.get(CAL + "supported-calendar-component-set")
+            if (kind is None or kind.find(CAL + "calendar") is None or components is None
+                    or {component.get("name", "").upper() for component in components} != {"VTODO"}):
+                raise SyncError("Cue can only delete calendars that the server marks as task-only.")
+            data, _ = self.fetch("DELETE", target, headers={"Depth": "infinity"})
+            if data.strip():
+                # WebDAV can return a multi-status response for a partial collection deletion.
+                self.propfind(target, "<d:resourcetype/>")
+                raise SyncError("The CalDAV server did not confirm that the entire list was deleted.")
+        except ResponseError as error:
+            if error.status != 404:
+                raise
+
     def tasks(self, list_url):
         body = b'''<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
             <d:prop><d:getetag/><c:calendar-data/></d:prop>
@@ -673,6 +694,19 @@ class Microsoft:
     def create_list(self, name):
         created = self.api("POST", "me/todo/lists", {"displayName": name})
         return created["id"], created["displayName"]
+
+    def delete_list(self, list_id):
+        if not list_id or list_id in (".", ".."):
+            raise SyncError("This Microsoft To Do list has no valid server ID.")
+        path = f"me/todo/lists/{quote(list_id, safe='')}"
+        try:
+            current = self.api("GET", path)
+            if current.get("wellknownListName") in ("defaultList", "flaggedEmails"):
+                raise SyncError("Microsoft To Do does not allow deleting this built-in list.")
+            self.api("DELETE", path)
+        except ResponseError as error:
+            if error.status != 404:
+                raise
 
     def tasks(self, list_id, *, cached_checklists=None, publish=None, checklist_progress=None):
         base = f"me/todo/lists/{quote(list_id, safe='')}/tasks"

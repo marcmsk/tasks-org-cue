@@ -56,6 +56,20 @@ class StoreTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.store = Store(Path(self.tmp.name) / "tasks.sqlite3")
 
+    def test_deleting_a_list_removes_its_tasks_and_does_not_restore_the_inbox(self):
+        parent = self.store.add_task("inbox", "Inbox parent")
+        self.store.add_subtask(parent, "Inbox child")
+        self.store.edit_task(parent, {"completed": 1})
+        other = self.store.add_list("Other list")
+        survivor = self.store.add_task(other, "Keep me")
+
+        self.store.delete_list("inbox")
+
+        reopened = Store(self.store.path)
+        self.assertIsNone(reopened.list("inbox"))
+        self.assertEqual([task["id"] for task in reopened.tasks()], [survivor])
+        self.assertEqual(reopened.query("SELECT id FROM tasks WHERE list_id='inbox'"), [])
+
     def test_reminder_debounce_and_completion(self):
         key = self.store.add_task("inbox", "Take a walk")
         self.store.edit_task(key, {"reminder": "2020-01-01T10:00:00+00:00"})
@@ -809,6 +823,20 @@ class ProviderTest(unittest.TestCase):
             self.assertEqual(provider.create_list("Travel"), ("new-list", "Travel"))
         api.assert_called_once_with("POST", "me/todo/lists", {"displayName": "Travel"})
 
+    def test_microsoft_deletes_custom_lists_and_protects_builtin_lists(self):
+        provider = Microsoft(None, None, None, access_token="fixture")
+        path = "me/todo/lists/custom%2Flist"
+        with patch.object(provider, "api", side_effect=[{"wellknownListName": "none"}, None]) as api:
+            provider.delete_list("custom/list")
+        self.assertEqual([call.args for call in api.call_args_list], [("GET", path), ("DELETE", path)])
+        for builtin in ("defaultList", "flaggedEmails"):
+            with patch.object(provider, "api", return_value={"wellknownListName": builtin}) as api:
+                with self.assertRaisesRegex(SyncError, "built-in"):
+                    provider.delete_list("builtin")
+            api.assert_called_once_with("GET", "me/todo/lists/builtin")
+        with patch.object(provider, "api", side_effect=ResponseError(404, {})):
+            provider.delete_list("already-removed")
+
     def test_ical_patch_preserves_metadata_and_alarm(self):
         original = dict(task(), id="local", title="A new title", completed_at=None)
         modified = render_ical(original)
@@ -871,6 +899,29 @@ class ProviderTest(unittest.TestCase):
         tree = ET.fromstring(payload)
         self.assertEqual(tree.findtext(".//{DAV:}displayname"), name)
         self.assertEqual(tree.find(".//{urn:ietf:params:xml:ns:caldav}comp").get("name"), "VTODO")
+
+    def test_caldav_only_deletes_a_confirmed_task_only_collection(self):
+        provider = CalDAV("https://example.test/dav/", "user", "test")
+        href = "/cal/tasks/"
+        target = "https://example.test" + href
+        kind = ET.fromstring('<d:resourcetype xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                             '<d:collection/><c:calendar/></d:resourcetype>')
+        components = ET.fromstring('<c:supported-calendar-component-set xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                                   '<c:comp name="VTODO"/></c:supported-calendar-component-set>')
+        rows = [(href, {kind.tag: kind, components.tag: components})]
+        with patch.object(provider, "propfind", return_value=rows), patch.object(provider, "fetch", return_value=(b"", {})) as fetch:
+            provider.delete_list(target)
+        fetch.assert_called_once_with("DELETE", target, headers={"Depth": "infinity"})
+
+        with patch.object(provider, "propfind", return_value=rows), patch.object(provider, "fetch", return_value=(b"partial", {})):
+            with self.assertRaisesRegex(SyncError, "entire list"):
+                provider.delete_list(target)
+
+        ET.SubElement(components, "{urn:ietf:params:xml:ns:caldav}comp", name="VEVENT")
+        with patch.object(provider, "propfind", return_value=rows), patch.object(provider, "fetch") as fetch:
+            with self.assertRaisesRegex(SyncError, "task-only"):
+                provider.delete_list(target)
+        fetch.assert_not_called()
 
     def test_microsoft_patch_does_not_replace_unchanged_html_notes(self):
         original = graph_task({"id": "test", "title": "Train", "body": {"contentType": "html", "content": "<p>Return</p>"}})
