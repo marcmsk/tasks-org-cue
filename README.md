@@ -9,7 +9,7 @@ The screenshots use sample tasks and accounts.
 
 ### Today in dark mode
 
-![Today in dark mode with its blue calendar marker, workload marks, and colored list badges. On-device tasks also show a gray Local badge.](docs/screenshots/cue-today-dark.png)
+![Today in dark mode with the search magnifier at the right of the title, a blue calendar marker, and colored list badges. On-device tasks also show a gray Local badge.](docs/screenshots/cue-today-dark.png)
 
 ### Upcoming in light mode
 
@@ -17,7 +17,11 @@ The screenshots use sample tasks and accounts.
 
 ### Live search and task details
 
-![The Home list filtered by “water,” with the green calendar marker and the autosaving Task Details panel open. Subtasks have drag handles.](docs/screenshots/cue-task-details-dark.png)
+![The Home list filtered by “water,” with a clear button in the search field and the autosaving Task Details panel open. Subtasks have drag handles.](docs/screenshots/cue-task-details-dark.png)
+
+### Delete List confirmation
+
+![The Delete List dialog asks for the exact list name before enabling Delete.](docs/screenshots/cue-delete-list-light.png)
 
 ### Unscheduled tasks and preferences
 
@@ -114,9 +118,11 @@ badge. The calendar's Today marker picks up the color of the selected list.
 Use the eye button to hide a list from the sidebar and combined views.
 **Menu → Show Hidden Lists**
 reveals hidden lists so you can open or restore them individually.
-Use the search field above the tasks to filter the current view by title or
-notes. Choose **All Tasks** to search across lists. Press **Ctrl+F** to focus
-the field.
+Hover over or select the search icon beside the view title to filter tasks by
+title or notes. The field stays visible while a filter is active, and the icon
+becomes a clear button. The field folds away when you leave it empty. Choose
+**All Tasks** to search across lists. Press **Ctrl+F** to focus the field or
+**Esc** in the field to clear it.
 
 Tasks without a due date show a crossed-out calendar. Under
 **Preferences → Task Views**, choose where undated tasks sort and whether to
@@ -165,6 +171,11 @@ accounts and an installed desktop session to verify.
 
 ### Unreleased
 
+- Task search opens beside the view title from a fixed magnifier. The field
+  stays visible while filtering, and the same icon becomes a clear button.
+- **Delete List…** opens from List Settings or the right-click menu. Enter the
+  exact list name to confirm. The list and its tasks disappear immediately,
+  then return with an alert if deletion fails.
 - Task Details now autosaves edits and briefly highlights the saved field.
   Drag subtask handles to change their order, and select Today directly when
   filling a blank date.

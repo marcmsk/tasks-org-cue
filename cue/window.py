@@ -155,6 +155,9 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
     background-color: color-mix(in srgb, var(--accent-bg-color) 20%, transparent);
     transition-duration: 0ms;
 }
+.cue-search-button { min-width: 30px; min-height: 30px; padding: 0; opacity: .68; }
+.cue-search-button:hover, .cue-search-button:focus-visible { opacity: 1; }
+.cue-search-entry { min-height: 30px; padding-right: 7px; }
 """
 
 
@@ -332,29 +335,12 @@ class Window(Adw.ApplicationWindow):
         main.add_css_class("cue-content")
         self.right.set_content(main)
         task_header = Adw.Clamp(maximum_size=860, tightening_threshold=520)
-        title_block = margins(Gtk.Grid(column_homogeneous=True), 20)
+        title_block = margins(box(spacing=12), 20)
         title_block.set_margin_bottom(0)
-        self.title = label("Today", "title-1", single_line_mode=True, ellipsize=Pango.EllipsizeMode.END)
-        title_block.attach(self.title, 0, 0, 4, 1)
-        self.search = Gtk.SearchEntry(placeholder_text="Filter tasks…", width_chars=6,
-                                      margin_start=12, valign=Gtk.Align.CENTER)
-        self.search.connect("search-changed", lambda *_: self.render_tasks())
-        self.search.connect("stop-search", lambda entry: entry.set_text(""))
-        title_block.attach(self.search, 4, 0, 2, 1)
-
-        layout = title_block.get_layout_manager()
-        title_cell = layout.get_layout_child(self.title)
-        search_cell = layout.get_layout_child(self.search)
-
-        def resize_search(title_columns):
-            title_cell.set_column_span(title_columns)
-            search_cell.set_column(title_columns)
-            search_cell.set_column_span(6 - title_columns)
-
-        focus = Gtk.EventControllerFocus()
-        focus.connect("enter", lambda *_: resize_search(3))
-        focus.connect("leave", lambda *_: resize_search(4))
-        self.search.add_controller(focus)
+        self.title = label("Today", "title-1", single_line_mode=True, ellipsize=Pango.EllipsizeMode.END,
+                           hexpand=True, valign=Gtk.Align.START)
+        title_block.append(self.title)
+        title_block.append(self.build_search())
         task_header.set_child(title_block)
         main.append(task_header)
         page = Adw.Clamp(maximum_size=860, tightening_threshold=520)
@@ -409,6 +395,68 @@ class Window(Adw.ApplicationWindow):
     def toggle_sidebar(self, *_):
         self.left.set_show_sidebar(not self.left.get_show_sidebar())
 
+    def build_search(self):
+        self.search_control = Gtk.Stack(hhomogeneous=False, valign=Gtk.Align.START, margin_top=10)
+        search_icon = "system-search-symbolic"
+        button = icon_button(search_icon, "Search tasks", self.focus_search)
+        button.add_css_class("cue-search-button")
+        self.search_control.add_child(button)
+        self.search = Gtk.Entry(placeholder_text="Filter tasks…", width_chars=18,
+                                secondary_icon_name=search_icon, secondary_icon_tooltip_text="Search tasks")
+        self.search.add_css_class("cue-search-entry")
+        self.search.update_property([Gtk.AccessibleProperty.LABEL], ["Filter tasks"])
+        self.search_control.add_child(self.search)
+
+        def icon_clicked(entry, _position):
+            if entry.get_text():
+                entry.set_text("")
+            entry.grab_focus()
+
+        self.search.connect("icon-release", icon_clicked)
+
+        def changed(entry):
+            has_text = bool(entry.get_text())
+            entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                          "edit-clear-symbolic" if has_text else search_icon)
+            entry.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY,
+                                        "Clear search" if has_text else "Search tasks")
+            self.render_tasks()
+
+        def collapse_empty_search(*_args):
+            if not self.search.get_text():
+                self.search_control.set_visible_child(button)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: self.search_control.set_visible_child(self.search))
+        motion.connect("leave", collapse_empty_search)
+        self.search_control.add_controller(motion)
+        focus = Gtk.EventControllerFocus()
+
+        def focus_left(*_args):
+            if not motion.contains_pointer():
+                collapse_empty_search()
+
+        focus.connect("leave", focus_left)
+        self.search.add_controller(focus)
+
+        def search_key(_controller, keyval, _keycode, _state):
+            if keyval != Gdk.KEY_Escape:
+                return False
+            self.search.set_text("")
+            collapse_empty_search()
+            button.grab_focus()
+            return True
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", search_key)
+        self.search.add_controller(keys)
+        self.search.connect("changed", changed)
+        return self.search_control
+
+    def focus_search(self, *_):
+        self.search_control.set_visible_child(self.search)
+        self.search.grab_focus()
+
     def toast(self, message):
         self.root.add_toast(Adw.Toast(title=message))
 
@@ -438,14 +486,15 @@ class Window(Adw.ApplicationWindow):
             self.left.set_show_sidebar(False)
 
     def refresh(self):
-        self.lists = self.store.lists()
+        pending = self.app.pending_list_deletions
+        self.lists = [item for item in self.store.lists() if item["id"] not in pending]
         self.lists_by_id = {item["id"]: item for item in self.lists}
-        self.hidden_lists = {item["id"] for item in self.lists if item["hidden"]}
+        self.hidden_lists = {item["id"] for item in self.lists if item["hidden"]} | pending
         self.show_hidden = self.app.lookup_action("show-hidden-lists").get_state().get_boolean()
         self.show_reminders = self.store.setting("show-reminders-view", True)
         self.show_overdue = self.store.setting("show-overdue-view", False)
         self.show_unscheduled = self.store.setting("show-unscheduled-view", False)
-        self.cache = self.store.tasks()
+        self.cache = [task for task in self.store.tasks() if task["list_id"] not in pending]
         self.tasks_by_id = {task["id"]: task for task in self.cache}
         self.visible_tasks = []
         self.children = defaultdict(list)
@@ -548,8 +597,16 @@ class Window(Adw.ApplicationWindow):
             entry = Gio.MenuItem.new(title, None)
             entry.set_action_and_target_value(action, action_target)
             menu.append_item(entry)
-        gear = Gtk.MenuButton(icon_name="emblem-system-symbolic", tooltip_text="List Settings", menu_model=menu,
-                              has_frame=False, valign=Gtk.Align.CENTER)
+        context_menu = Gio.Menu()
+        context_menu.append_section(None, menu)
+        delete = Gio.MenuItem.new("Delete List…", None)
+        delete.set_icon(Gio.ThemedIcon.new("edit-delete-symbolic"))
+        delete.set_action_and_target_value("app.delete-list", action_target)
+        destructive = Gio.Menu()
+        destructive.append_item(delete)
+        context_menu.append_section(None, destructive)
+        gear = Gtk.MenuButton(icon_name="emblem-system-symbolic", tooltip_text="List Settings",
+                              menu_model=context_menu, has_frame=False, valign=Gtk.Align.CENTER)
         gear.add_css_class("cue-sidebar-control")
         row.append(gear)
         visibility = icon_button("view-conceal-symbolic" if hidden else "view-reveal-symbolic", visibility_label)
@@ -566,18 +623,7 @@ class Window(Adw.ApplicationWindow):
         star.add_css_class("cue-sidebar-control")
         row.append(star)
 
-        context_menu = Gio.Menu()
-        context_menu.append_section(None, menu)
-        delete = Gio.MenuItem.new("Delete List…", None)
-        delete.set_icon(Gio.ThemedIcon.new("edit-delete-symbolic"))
-        delete.set_action_and_target_value("app.delete-list", action_target)
-        destructive = Gio.Menu()
-        destructive.append_item(delete)
-        context_menu.append_section(None, destructive)
-
         def popup_context(*_args):
-            gear.set_menu_model(context_menu)
-            gear.get_popover().connect("closed", lambda *_: gear.set_menu_model(menu))
             gear.popup()
 
         click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)

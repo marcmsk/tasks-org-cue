@@ -61,6 +61,7 @@ class Application(Adw.Application):
         self.stopping = False
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cue-sync")
         self.queued_jobs = deque()
+        self.pending_list_deletions = set()
         self.sign_in_cancelled = None
         self.sync_source = 0
         self.retry_source = 0
@@ -89,7 +90,7 @@ class Application(Adw.Application):
         self.action("list-color", self.list_color, "s")
         self.action("toggle-list-hidden", self.toggle_list_hidden, "s")
         self.action("toggle-list-favorite", self.toggle_list_favorite, "s")
-        self.action("search", lambda: self.present().search.grab_focus())
+        self.action("search", lambda: self.present().focus_search())
         self.action("sync-status", self.show_sync_status)
         hidden = Gio.SimpleAction.new_stateful("show-hidden-lists", None, GLib.Variant("b", False))
         hidden.connect("change-state", self.show_hidden_lists)
@@ -224,7 +225,7 @@ class Application(Adw.Application):
     def open_task(self, task_id):
         window = self.present()
         task = self.store.task(task_id)
-        if task:
+        if task and task["list_id"] not in self.pending_list_deletions:
             window.select_scope(task["list_id"])
             window.open_task(task_id)
         else:
@@ -749,7 +750,7 @@ class Application(Adw.Application):
 
     def delete_list(self, list_id):
         current = self.store.list(list_id)
-        if current is None or self.window is None:
+        if current is None or self.window is None or list_id in self.pending_list_deletions:
             return
         name = current["name"]
         location = "from the account and synced devices" if current["account_id"] else "from this device"
@@ -767,7 +768,7 @@ class Application(Adw.Application):
         entry.connect("changed", lambda row: dialog.set_response_enabled("delete", row.get_text() == name))
 
         def confirmed(_dialog, response):
-            if response != "delete" or entry.get_text() != name:
+            if response != "delete" or entry.get_text() != name or list_id in self.pending_list_deletions:
                 return
 
             def remove():
@@ -784,13 +785,24 @@ class Application(Adw.Application):
                 self.store.delete_list(list_id)
 
             def removed(_result, error):
-                if not self.window:
-                    return
+                self.pending_list_deletions.discard(list_id)
                 if error:
-                    self.account_notice("Couldn’t Delete List", error, (self.window,))
+                    heading = "Couldn’t Delete List"
+                    message = f'“{name}”\n\n{error}'
+                    if self.window:
+                        self.account_notice(heading, message, (self.window,))
+                    else:
+                        notice = Gio.Notification.new(heading)
+                        notice.set_body(message)
+                        self.send_notification(f"delete-list-{list_id}", notice)
                 else:
                     self.notify(f'Deleted “{name}”.')
 
+            if self.window:
+                self.window.flush_editor()
+            self.pending_list_deletions.add(list_id)
+            if self.window:
+                self.window.refresh()
             self.notify("Deleting list…")
             self.run_job(remove, removed, queue=True)
 
