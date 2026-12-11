@@ -15,6 +15,10 @@ The screenshots use sample tasks and accounts.
 
 ![Upcoming tasks grouped by due date, with colored list badges and a gray Today marker.](docs/screenshots/cue-upcoming-light.png)
 
+### Selected-list timeline in dark mode
+
+![The Personal list arranged on a subtle timeline with Overdue, Due Today, This week, This month, Later, and Completed sections. This month is collapsed while Later remains expanded.](docs/screenshots/cue-list-timeline-dark.png)
+
 ### Live search and task details
 
 ![The Home list filtered by “water,” with a clear button in the search field and the autosaving Task Details panel open. Subtasks have drag handles.](docs/screenshots/cue-task-details-dark.png)
@@ -27,7 +31,7 @@ The screenshots use sample tasks and accounts.
 
 ![The Unscheduled sidebar view with tasks from multiple lists. A crossed-out calendar appears before each task's badges.](docs/screenshots/cue-unscheduled-light.png)
 
-![Preferences for sorting undated tasks, showing the Unscheduled sidebar view, and configuring a due-date notification time.](docs/screenshots/cue-preferences-light.png)
+![Preferences in dark mode with controls for undated-task sorting, week and month groups, optional sidebar views, and due-date notifications.](docs/screenshots/cue-preferences-dark.png)
 
 ### Custom Repeat
 
@@ -135,9 +139,10 @@ lists.
 
 Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
 whether the section is collapsed.
-Selected lists group upcoming tasks into **This week**, **This month**, and
-**Later**. The latter two sections can also be collapsed, and Cue remembers
-their state.
+Selected lists arrange dated tasks on a subtle timeline with **Due Today**,
+**This week**, **This month**, and **Later** sections. The latter two sections
+can be collapsed, and Cue remembers their state. Turn off **Show Week and Month
+Groups** to combine every remaining open task under **Later**.
 
 When Cue reopens, it restores the last selected list or view.
 
@@ -186,6 +191,9 @@ accounts and an installed desktop session to verify.
 - The optional **Unscheduled** sidebar view collects tasks without due dates.
   Preferences control whether undated tasks sort first or last, and a
   crossed-out calendar marks them in task rows.
+- Selected lists arrange tasks on a subtle date-group timeline. Optional
+  **This week** and **This month** sections can be collapsed or combined into
+  **Later** from Task Views preferences.
 - Combined views show colored list badges and a separate **Local** badge for
   on-device tasks. The calendar's Today marker follows the selected list's
   color, with a contrasting workload line. Sidebar headings and hover controls

@@ -1395,6 +1395,7 @@ class Application(Adw.Application):
                               (5, ["Check travel times", "Pack lunch"])]:
             for title in tasks:
                 self.store.add_task(personal, title, (today + timedelta(days=offset)).isoformat())
+        self.store.add_task(personal, "Renew travel card", (today + timedelta(days=40)).isoformat())
 
 
 def desktop_argument(path):
