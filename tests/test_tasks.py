@@ -121,6 +121,7 @@ class StoreTest(unittest.TestCase):
 
         tasks = [
             {"title": "Today", "due": "2026-12-09", "completed": False},
+            {"title": "Unscheduled", "due": None, "completed": False},
             {"title": "Week", "due": "2026-12-13", "completed": False},
             {"title": "Month", "due": "2026-12-20", "completed": False},
             {"title": "Later", "due": "2027-01-15", "completed": False},
@@ -136,8 +137,7 @@ class StoreTest(unittest.TestCase):
         self.assertEqual([(heading, [task["title"] for task in section])
                           for heading, section in groups if section], [
             ("Due Today", ["Today"]),
-            ("", ["Week", "Month"]),
-            ("Later", ["Later"]),
+            ("Later", ["Unscheduled", "Week", "Month", "Later"]),
         ])
 
     def test_sync_logs_are_private_and_can_move_to_a_new_directory(self):

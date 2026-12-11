@@ -95,10 +95,13 @@ def local_time(stamp):
 CSS = """
 .cue-sidebar { --cue-sidebar-color: var(--sidebar-bg-color); background: var(--cue-sidebar-color); }
 .cue-detail { background: var(--secondary-sidebar-bg-color); }
+.cue-content { --cue-content-color: var(--window-bg-color); background: var(--cue-content-color); }
 .cue-dark .cue-sidebar { --cue-sidebar-color: #262628; }
 .cue-dark .cue-detail { background: #252527; }
-.cue-dark .cue-content { background: #1d1d1f; }
+.cue-dark .cue-content { --cue-content-color: #1d1d1f; }
 .cue-sync-warning { color: var(--warning-color, #955a08); }
+.cue-sync-indicator { min-width: 16px; min-height: 16px; padding: 0; }
+.cue-sync-indicator image { -gtk-icon-size: 12px; }
 .cue-calendar-day { padding: 0; min-width: 32px; min-height: 34px; border-radius: 8px; font-weight: normal; }
 .cue-calendar-day .cue-numeral { font-variant-numeric: tabular-nums; }
 .cue-calendar-day.cue-selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
@@ -156,6 +159,23 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
     --cue-overdue-tint: color-mix(in srgb, var(--warning-color, #955a08) 12%, transparent);
     background-image: linear-gradient(var(--cue-overdue-tint), var(--cue-overdue-tint));
 }
+.cue-task-horizon-month .cue-task-row {
+    --cue-horizon-tint: rgba(0, 0, 0, .06);
+    background-image: linear-gradient(var(--cue-horizon-tint), var(--cue-horizon-tint));
+}
+.cue-task-horizon-later .cue-task-row {
+    --cue-horizon-tint: rgba(0, 0, 0, .12);
+    background-image: linear-gradient(var(--cue-horizon-tint), var(--cue-horizon-tint));
+}
+.cue-dark .cue-task-horizon-month .cue-task-row { --cue-horizon-tint: rgba(0, 0, 0, .14); }
+.cue-dark .cue-task-horizon-later .cue-task-row { --cue-horizon-tint: rgba(0, 0, 0, .26); }
+.cue-task-timeline-line { min-width: 1px; background-color: alpha(currentColor, .16); }
+.cue-task-timeline .cue-task-section-heading {
+    color: alpha(currentColor, .58); font-size: .88em;
+    background-color: var(--cue-content-color); padding: 2px 6px 2px 0;
+}
+.cue-task-timeline .cue-task-section-count { font-size: .94em; }
+.cue-task-timeline > .boxed-list { margin-left: 51px; }
 .cue-task-due-today { color: color-mix(in srgb, var(--warning-color, #955a08) 65%, var(--window-fg-color)); }
 .cue-task-row.cue-task-selected { background: color-mix(in srgb, var(--accent-bg-color) 33%, transparent); }
 .cue-task-row.cue-subtask-drop-before { box-shadow: inset 0 2px var(--accent-bg-color); }
@@ -317,8 +337,10 @@ class Window(Adw.ApplicationWindow):
         header.pack_end(menu)
         self.sync_indicator = Gtk.Button(action_name="app.sync-status")
         self.sync_indicator.add_css_class("flat")
-        self.sync_spinner = Gtk.Spinner(width_request=16, height_request=16)
+        self.sync_indicator.add_css_class("cue-sync-indicator")
+        self.sync_spinner = Gtk.Spinner(width_request=12, height_request=12)
         self.sync_warning = Gtk.Image(icon_name="dialog-warning-symbolic")
+        self.sync_warning.set_pixel_size(12)
         self.sync_warning.add_css_class("cue-sync-warning")
         header.pack_end(self.sync_indicator)
         self.update_sync_indicator()
@@ -361,7 +383,18 @@ class Window(Adw.ApplicationWindow):
         page = Adw.Clamp(maximum_size=860, tightening_threshold=520)
         self.task_groups = margins(box(True, 14), 20)
         self.task_groups.set_margin_top(12)
-        page.set_child(self.task_groups)
+        line_layer = box()
+        line_layer.append(Gtk.Box(width_request=38))
+        self.task_timeline = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.START,
+                                           valign=Gtk.Align.FILL, can_target=False, visible=False)
+        self.task_timeline.add_css_class("cue-task-timeline-line")
+        self.task_timeline.set_margin_top(12)
+        line_layer.append(self.task_timeline)
+        line_layer.append(Gtk.Box(hexpand=True))
+        task_overlay = Gtk.Overlay(child=line_layer)
+        task_overlay.add_overlay(self.task_groups)
+        task_overlay.set_measure_overlay(self.task_groups, True)
+        page.set_child(task_overlay)
         main.append(scrolled(page))
         quick = margins(box(spacing=6), 12)
         self.quick = Gtk.Entry(hexpand=True, placeholder_text="Add a task…")
@@ -746,6 +779,11 @@ class Window(Adw.ApplicationWindow):
         needle = " ".join(self.search.get_text().casefold().split())
         current_list = self.lists_by_id.get(self.scope)
         tasks = self.cache if current_list and current_list["hidden"] else self.visible_tasks
+        if current_list:
+            self.task_groups.add_css_class("cue-task-timeline")
+        else:
+            self.task_groups.remove_css_class("cue-task-timeline")
+        self.task_timeline.set_visible(current_list is not None)
         if needle:
             tasks = [task for task in tasks if needle in " ".join((task["title"] + " " + task["notes"]).casefold().split())]
         show_list_badge = current_list is None
@@ -794,15 +832,21 @@ class Window(Adw.ApplicationWindow):
                 continue
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
             rows.add_css_class("boxed-list")
+            if heading == "This month":
+                rows.add_css_class("cue-task-horizon-month")
+            elif heading in ("Later", "Completed"):
+                rows.add_css_class("cue-task-horizon-later")
             rows.connect("row-activated", self.toggle_task_details)
             if heading == "Completed":
-                self.task_groups.append(self.completed_heading(rows, items, show_list_badge))
+                heading_widget = self.completed_heading(rows, items, show_list_badge)
+                self.task_groups.append(self.timeline_heading(heading_widget, current_list is not None))
             elif heading in ("This month", "Later"):
-                self.task_groups.append(self.collapsible_task_heading(
-                    heading, rows, items, show_list_badge))
+                heading_widget = self.collapsible_task_heading(heading, rows, items, show_list_badge)
+                self.task_groups.append(self.timeline_heading(heading_widget, current_list is not None))
             else:
                 if heading:
-                    self.task_groups.append(label(heading, "heading"))
+                    title = label(heading, "heading", "cue-task-section-heading")
+                    self.task_groups.append(self.timeline_heading(title, current_list is not None))
                 self.populate_task_rows(rows, items, show_list_badge)
             self.task_groups.append(rows)
         if not any(items for _, items in groups):
@@ -859,12 +903,12 @@ class Window(Adw.ApplicationWindow):
             else:
                 remainder.append(("", unscheduled))
         else:
-            near_term = this_week + this_month
+            remaining = this_week + this_month + later
             if unscheduled_first:
-                near_term = unscheduled + near_term
+                remaining = unscheduled + remaining
             else:
-                remainder.append(("", unscheduled))
-            future = [("", near_term), ("Later", later)]
+                remaining += unscheduled
+            future = [("Later", remaining)]
         return [("Overdue", overdue), ("Due Today", due_today), *future, *remainder,
                 ("Completed", completed)]
 
@@ -875,14 +919,27 @@ class Window(Adw.ApplicationWindow):
             if task["id"] == self.task_id and self.right.get_show_sidebar():
                 row.add_css_class("cue-task-selected")
 
+    @staticmethod
+    def timeline_heading(heading, enabled):
+        if not enabled:
+            return heading
+        heading.set_hexpand(True)
+        heading.set_margin_start(0)
+        return heading
+
     def completed_heading(self, rows, tasks, show_list_badge):
-        content = box(spacing=8)
-        content.append(label("Completed", "heading", hexpand=True))
-        content.append(label(str(len(tasks)), "caption", "dim-label"))
+        content = box(spacing=8, baseline_position=Gtk.BaselinePosition.CENTER)
+        content.append(label("Completed", "heading", valign=Gtk.Align.BASELINE))
+        count = label(str(len(tasks)), "caption", "dim-label", "cue-task-section-count",
+                      valign=Gtk.Align.BASELINE)
+        count.set_margin_top(1)
+        content.append(count)
         arrow = Gtk.Image()
         content.append(arrow)
+        content.append(Gtk.Box(hexpand=True))
         button = Gtk.Button(child=content)
         button.add_css_class("flat")
+        button.add_css_class("cue-task-section-heading")
         button.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed ({len(tasks)})"])
 
         def update():
@@ -904,13 +961,18 @@ class Window(Adw.ApplicationWindow):
         return button
 
     def collapsible_task_heading(self, heading, rows, tasks, show_list_badge):
-        content = box(spacing=8)
-        content.append(label(heading, "heading", hexpand=True))
-        content.append(label(str(len(tasks)), "caption", "dim-label"))
+        content = box(spacing=8, baseline_position=Gtk.BaselinePosition.CENTER)
+        content.append(label(heading, "heading", valign=Gtk.Align.BASELINE))
+        count = label(str(len(tasks)), "caption", "dim-label", "cue-task-section-count",
+                      valign=Gtk.Align.BASELINE)
+        count.set_margin_top(1)
+        content.append(count)
         arrow = Gtk.Image()
         content.append(arrow)
+        content.append(Gtk.Box(hexpand=True))
         button = Gtk.Button(child=content)
         button.add_css_class("flat")
+        button.add_css_class("cue-task-section-heading")
         button.update_property([Gtk.AccessibleProperty.LABEL], [f"{heading} ({len(tasks)})"])
 
         def update():
