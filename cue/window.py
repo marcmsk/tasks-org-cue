@@ -100,10 +100,17 @@ CSS = """
 .cue-dark .cue-detail { background: #252527; }
 .cue-dark .cue-content { --cue-content-color: #1d1d1f; }
 .cue-sync-warning { color: var(--warning-color, #955a08); }
-.cue-sync-indicator { min-width: 16px; min-height: 16px; padding: 0; }
+.cue-sync-indicator { min-width: 32px; min-height: 32px; padding: 0; border-radius: 9999px; }
 .cue-sync-indicator image { -gtk-icon-size: 12px; }
+.cue-sync-indicator spinner { min-width: 16px; min-height: 16px; -gtk-icon-size: 16px; }
+.cue-calendar-heading > button { min-height: 28px; padding: 2px 6px; }
+.cue-calendar-heading image { opacity: .55; }
+.cue-calendar-month-selected {
+    background: color-mix(in srgb, var(--accent-bg-color) 24%, transparent);
+}
 .cue-calendar-day { padding: 0; min-width: 32px; min-height: 34px; border-radius: 8px; font-weight: normal; }
 .cue-calendar-day .cue-numeral { font-variant-numeric: tabular-nums; }
+.cue-calendar-priority-flag { color: var(--error-color, #c01c28); }
 .cue-calendar-day.cue-selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
 .cue-calendar-day.cue-today.cue-selected { background: transparent; }
 .cue-calendar-day .cue-today-marker {
@@ -120,7 +127,13 @@ CSS = """
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
 .cue-sidebar-heading { min-height: 34px; }
-.cue-sidebar-heading label { font-size: .88em; font-weight: 600; }
+.cue-section-heading, .cue-editor .title {
+    color: alpha(currentColor, .58); font-size: .88em; font-weight: 600;
+}
+.cue-sidebar-calendar {
+    margin-bottom: 12px; padding: 6px 0 10px; border-radius: 12px;
+    background-color: color-mix(in srgb, currentColor 4%, transparent);
+}
 .cue-sidebar-list { border-radius: 8px; }
 .cue-sidebar-list.cue-sidebar-hover { background: color-mix(in srgb, currentColor 8%, transparent); }
 .cue-sidebar-row.cue-scope-selected, .cue-sidebar-list.cue-scope-selected {
@@ -169,9 +182,13 @@ button.cue-sidebar-control:focus-visible, menubutton.cue-sidebar-control > butto
 }
 .cue-dark .cue-task-horizon-month .cue-task-row { --cue-horizon-tint: rgba(0, 0, 0, .14); }
 .cue-dark .cue-task-horizon-later .cue-task-row { --cue-horizon-tint: rgba(0, 0, 0, .26); }
-.cue-task-timeline-line { min-width: 1px; background-color: alpha(currentColor, .16); }
+.cue-task-timeline-line {
+    --cue-timeline-end: rgba(0, 0, 0, .12);
+    min-width: 1px;
+    background-image: linear-gradient(to bottom, alpha(currentColor, .16), var(--cue-timeline-end));
+}
+.cue-dark .cue-task-timeline-line { --cue-timeline-end: rgba(0, 0, 0, .26); }
 .cue-task-timeline .cue-task-section-heading {
-    color: alpha(currentColor, .58); font-size: .88em;
     background-color: var(--cue-content-color); padding: 2px 6px 2px 0;
 }
 .cue-task-timeline .cue-task-section-count { font-size: .94em; }
@@ -205,9 +222,64 @@ class MiniCalendar(Gtk.Box):
         self.tasks = []
         toolbar = box(spacing=4)
         toolbar.append(icon_button("go-previous-symbolic", "Previous month", lambda *_: self.change_month(-1)))
-        self.heading = label("", "heading", hexpand=True)
+        heading_button = Gtk.MenuButton(hexpand=True, has_frame=False, tooltip_text="Choose month and year")
+        heading_button.add_css_class("cue-calendar-heading")
+        heading_content = box(spacing=5, halign=Gtk.Align.CENTER)
+        self.heading = label("", "heading")
         self.heading.set_xalign(0.5)
-        toolbar.append(self.heading)
+        heading_content.append(self.heading)
+        heading_content.append(Gtk.Image(icon_name="pan-down-symbolic"))
+        heading_button.set_child(heading_content)
+        month_popover = Gtk.Popover()
+        picker = margins(box(True, 8), 10)
+        month_popover.set_child(picker)
+        heading_button.set_popover(month_popover)
+        year_line = box(spacing=8)
+        year_line.append(label("Year", "cue-section-heading", hexpand=True, valign=Gtk.Align.CENTER))
+        year_picker = Gtk.SpinButton.new_with_range(1, 9999, 1)
+        year_picker.set_numeric(True)
+        year_picker.set_width_chars(4)
+        year_picker.update_property([Gtk.AccessibleProperty.LABEL], ["Year"])
+        year_line.append(year_picker)
+        picker.append(year_line)
+        months = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, column_spacing=2, row_spacing=2)
+        picker.append(months)
+        month_buttons = {}
+
+        def choose_month(_button, number):
+            year_picker.update()
+            self.month = date(year_picker.get_value_as_int(), number, 1)
+            month_popover.popdown()
+            self.render()
+
+        for number, name in enumerate(calendar.month_abbr[1:], 1):
+            option = Gtk.Button(label=name)
+            option.add_css_class("flat")
+            option.connect("clicked", choose_month, number)
+            months.attach(option, (number - 1) % 3, (number - 1) // 3, 1, 1)
+            month_buttons[number] = option
+
+        picker.append(Gtk.Separator())
+        today_button = Gtk.Button(label="Today")
+        today_button.add_css_class("flat")
+
+        def choose_today(*_args):
+            month_popover.popdown()
+            self.changed(date.today())
+
+        today_button.connect("clicked", choose_today)
+        picker.append(today_button)
+
+        def show_picker(*_args):
+            year_picker.set_value(self.month.year)
+            for number, option in month_buttons.items():
+                if number == self.month.month:
+                    option.add_css_class("cue-calendar-month-selected")
+                else:
+                    option.remove_css_class("cue-calendar-month-selected")
+
+        month_popover.connect("show", show_picker)
+        toolbar.append(heading_button)
         toolbar.append(icon_button("go-next-symbolic", "Next month", lambda *_: self.change_month(1)))
         self.append(toolbar)
         self.grid = Gtk.Grid(column_homogeneous=True, row_spacing=2, hexpand=True)
@@ -232,6 +304,10 @@ class MiniCalendar(Gtk.Box):
         today = date.today()
         due = Counter(task["due"] for task in self.tasks if task["due"])
         completed = Counter(task["due"] for task in self.tasks if task["due"] and task["completed"])
+        high_priority = {
+            task["due"] for task in self.tasks
+            if task["due"] and not task["completed"] and 0 < task["priority"] < 5
+        }
         self.heading.set_label(self.month.strftime("%B %Y"))
         for column, name in enumerate(calendar.day_abbr):
             weekday = label(name[0], "caption", "dim-label")
@@ -244,8 +320,11 @@ class MiniCalendar(Gtk.Box):
             stamp = day.isoformat()
             done = completed[stamp]
             remaining = due[stamp] - done
+            urgent = stamp in high_priority
             tip = (f"Today · {done} of {due[stamp]} completed" if is_today else
                    f"{day.strftime('%A %d %B')} · {remaining} open {'task' if remaining == 1 else 'tasks'}")
+            if urgent:
+                tip += " · High priority"
             button = Gtk.Button(tooltip_text=tip)
             button.update_property([Gtk.AccessibleProperty.LABEL], [tip])
             button.add_css_class("flat")
@@ -261,8 +340,8 @@ class MiniCalendar(Gtk.Box):
             numeral = label(str(n), "cue-numeral")
             numeral.set_xalign(0.5)
             numeral.set_valign(Gtk.Align.CENTER)
+            overlay = Gtk.Overlay(child=numeral)
             if is_today or (day > today and remaining):
-                overlay = Gtk.Overlay(child=numeral)
                 if is_today:
                     overlay.add_css_class("cue-today-marker")
                     if self.list_color is not None:
@@ -274,9 +353,15 @@ class MiniCalendar(Gtk.Box):
                     marks.add_css_class("cue-workload")
                     marks.set_draw_func(self.draw_workload, remaining)
                     overlay.add_overlay(marks)
-                button.set_child(overlay)
-            else:
-                button.set_child(numeral)
+            if urgent:
+                flag = Gtk.DrawingArea(width_request=7, height_request=7, can_target=False,
+                                       halign=Gtk.Align.END, valign=Gtk.Align.START)
+                flag.set_margin_top(3)
+                flag.set_margin_end(3)
+                flag.add_css_class("cue-calendar-priority-flag")
+                flag.set_draw_func(self.draw_priority_flag)
+                overlay.add_overlay(flag)
+            button.set_child(overlay)
             button.connect("clicked", lambda _button, selected=day: self.changed(selected))
             position = first + n - 1
             self.grid.attach(button, position % 7, position // 7 + 1, 1, 1)
@@ -292,6 +377,16 @@ class MiniCalendar(Gtk.Box):
         ctx.move_to(x - half, y + 10)
         ctx.line_to(x + half, y + 10)
         ctx.stroke()
+
+    @staticmethod
+    def draw_priority_flag(widget, ctx, width, height):
+        color = widget.get_color()
+        ctx.set_source_rgba(color.red, color.green, color.blue, color.alpha)
+        ctx.move_to(0, 0)
+        ctx.line_to(width, 0)
+        ctx.line_to(width, height)
+        ctx.close_path()
+        ctx.fill()
 
 
 class Window(Adw.ApplicationWindow):
@@ -338,7 +433,9 @@ class Window(Adw.ApplicationWindow):
         self.sync_indicator = Gtk.Button(action_name="app.sync-status")
         self.sync_indicator.add_css_class("flat")
         self.sync_indicator.add_css_class("cue-sync-indicator")
-        self.sync_spinner = Gtk.Spinner(width_request=12, height_request=12)
+        self.sync_spinner = Gtk.Spinner(width_request=16, height_request=16,
+                                        halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.sync_spinner_view = Gtk.CenterBox(center_widget=self.sync_spinner)
         self.sync_warning = Gtk.Image(icon_name="dialog-warning-symbolic")
         self.sync_warning.set_pixel_size(12)
         self.sync_warning.add_css_class("cue-sync-warning")
@@ -358,12 +455,13 @@ class Window(Adw.ApplicationWindow):
             self.add_breakpoint(breakpoint)
         self.left.connect("notify::collapsed", self.sidebar_size_changed)
 
-        side = margins(box(True, 12), 10)
+        side = margins(box(True), 10)
         side.add_css_class("cue-sidebar")
         side_scroller = scrolled(side)
         side_scroller.add_css_class("cue-sidebar")
         self.left.set_sidebar(side_scroller)
         self.calendar = MiniCalendar(self.select_day)
+        self.calendar.add_css_class("cue-sidebar-calendar")
         side.append(self.calendar)
         self.navigation = box(True, 2)
         side.append(self.navigation)
@@ -406,14 +504,17 @@ class Window(Adw.ApplicationWindow):
         main.append(quick)
         self.quick_bar = quick
 
-        detail = box(True, 4)
+        detail = box(True)
         detail.add_css_class("cue-detail")
         self.right.set_sidebar(detail)
         details_header = margins(box(spacing=8), 10)
+        details_header.set_margin_bottom(4)
         details_header.append(label("Task Details", "heading", hexpand=True))
         details_header.append(icon_button("window-close-symbolic", "Close details", self.close_details))
         detail.append(details_header)
         self.editor = margins(box(True, 14), 12)
+        self.editor.set_margin_top(4)
+        self.editor.add_css_class("cue-editor")
         detail.append(scrolled(self.editor))
         self.theme_changed(Adw.StyleManager.get_default())
         self.refresh()
@@ -430,7 +531,7 @@ class Window(Adw.ApplicationWindow):
         active = enabled and self.app.sync_cancelled is not None
         warning = enabled and not active and self.app.has_sync_issues()
         if active or warning:
-            child = self.sync_spinner if active else self.sync_warning
+            child = self.sync_spinner_view if active else self.sync_warning
             if self.sync_indicator.get_child() is not child:
                 # Parent the spinner before starting it so its frame clock is
                 # available from the beginning of the sync.
@@ -689,7 +790,8 @@ class Window(Adw.ApplicationWindow):
         heading.add_css_class("cue-sidebar-heading")
         heading.set_margin_top(12)
         heading.set_margin_start(8)
-        name = label(title, "heading", "dim-label", single_line_mode=True, ellipsize=Pango.EllipsizeMode.END)
+        name = label(title, "heading", "cue-section-heading", single_line_mode=True,
+                     ellipsize=Pango.EllipsizeMode.END)
         identity = account["username"] if account else ""
         title_overlay = Gtk.Overlay(child=name, hexpand=True)
         fade = Gtk.Box(width_request=22, halign=Gtk.Align.END, can_target=False, visible=False)
@@ -712,7 +814,7 @@ class Window(Adw.ApplicationWindow):
         for item in lists:
             body.append(self.sidebar_row(item["name"], item["id"], item=item))
         if account and (tags := self.categories.get(group_id)):
-            tag_title = label("Categories", "caption", "dim-label")
+            tag_title = label("Categories", "heading", "cue-section-heading")
             tag_title.set_margin_start(10)
             body.append(tag_title)
             for tag in sorted(tags, key=str.casefold):
@@ -758,7 +860,7 @@ class Window(Adw.ApplicationWindow):
             heading.add_css_class("cue-sidebar-heading")
             heading.set_margin_start(8)
             heading.set_margin_top(12)
-            heading.append(label("Favorites", "heading", "dim-label"))
+            heading.append(label("Favorites", "heading", "cue-section-heading"))
             self.navigation.append(heading)
             for item in favorites:
                 self.navigation.append(self.sidebar_row(item["name"], item["id"], item=item))
@@ -845,7 +947,7 @@ class Window(Adw.ApplicationWindow):
                 self.task_groups.append(self.timeline_heading(heading_widget, current_list is not None))
             else:
                 if heading:
-                    title = label(heading, "heading", "cue-task-section-heading")
+                    title = label(heading, "heading", "cue-section-heading", "cue-task-section-heading")
                     self.task_groups.append(self.timeline_heading(title, current_list is not None))
                 self.populate_task_rows(rows, items, show_list_badge)
             self.task_groups.append(rows)
@@ -939,6 +1041,7 @@ class Window(Adw.ApplicationWindow):
         content.append(Gtk.Box(hexpand=True))
         button = Gtk.Button(child=content)
         button.add_css_class("flat")
+        button.add_css_class("cue-section-heading")
         button.add_css_class("cue-task-section-heading")
         button.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed ({len(tasks)})"])
 
@@ -972,6 +1075,7 @@ class Window(Adw.ApplicationWindow):
         content.append(Gtk.Box(hexpand=True))
         button = Gtk.Button(child=content)
         button.add_css_class("flat")
+        button.add_css_class("cue-section-heading")
         button.add_css_class("cue-task-section-heading")
         button.update_property([Gtk.AccessibleProperty.LABEL], [f"{heading} ({len(tasks)})"])
 
@@ -1159,7 +1263,7 @@ class Window(Adw.ApplicationWindow):
 
     def subtask_section(self, task_id):
         group = box(True, 8)
-        group.append(label("Subtasks", "heading"))
+        group.append(label("Subtasks", "heading", "cue-section-heading"))
         rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         rows.add_css_class("boxed-list")
         rows.connect("row-activated", self.toggle_task_details)
@@ -1557,7 +1661,7 @@ class Window(Adw.ApplicationWindow):
         self.editor.append(fields)
         if not microsoft_step:
             self.editor.append(self.subtask_section(task["id"]))
-            self.editor.append(label("Notes", "heading"))
+            self.editor.append(label("Notes", "heading", "cue-section-heading"))
             notes = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8, bottom_margin=8,
                                  left_margin=8, right_margin=8)
             notes.get_buffer().set_text(task["notes"])
