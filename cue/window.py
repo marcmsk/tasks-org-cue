@@ -794,7 +794,7 @@ class Window(Adw.ApplicationWindow):
             else:
                 name, groups = "Today", [
                     ("Overdue", overdue),
-                    ("Due Today", [t for t in tasks if t["due"] == today and not t["completed"]]),
+                    ("", [t for t in tasks if t["due"] == today and not t["completed"]]),
                     ("Completed", [t for t in tasks if t["due"] == today and t["completed"]]),
                 ]
         elif self.scope == "upcoming":
