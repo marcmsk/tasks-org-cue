@@ -579,6 +579,8 @@ class Application(Adw.Application):
         for key, title, subtitle, default in (
             ("unscheduled-first", "Show Unscheduled Tasks First",
              "Place tasks without a due date before dated tasks.", True),
+            ("show-week-month-groups", "Show Week and Month Groups",
+             "Group selected-list tasks into This week and This month sections.", True),
             ("show-reminders-view", "Show Reminders View",
              "Show the sidebar view when there are active reminders.", True),
             ("show-overdue-view", "Show Overdue View",

@@ -113,6 +113,33 @@ class StoreTest(unittest.TestCase):
             ("Completed", ["Done"]),
         ])
 
+    def test_list_week_and_month_groups_can_be_disabled(self):
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 9)
+
+        tasks = [
+            {"title": "Today", "due": "2026-12-09", "completed": False},
+            {"title": "Week", "due": "2026-12-13", "completed": False},
+            {"title": "Month", "due": "2026-12-20", "completed": False},
+            {"title": "Later", "due": "2027-01-15", "completed": False},
+        ]
+        window = SimpleNamespace(store=Mock())
+        window.store.setting.side_effect = lambda key, default: (
+            False if key == "show-week-month-groups" else default)
+
+        with patch("cue.window.date", FixedDate):
+            groups = Window.task_sections(window, tasks, group_overdue=True,
+                                          group_due_today=True, group_future=True)
+
+        self.assertEqual([(heading, [task["title"] for task in section])
+                          for heading, section in groups if section], [
+            ("Due Today", ["Today"]),
+            ("", ["Week", "Month"]),
+            ("Later", ["Later"]),
+        ])
+
     def test_sync_logs_are_private_and_can_move_to_a_new_directory(self):
         first = Path(self.tmp.name) / "first"
         second = Path(self.tmp.name) / "second"

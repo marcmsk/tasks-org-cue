@@ -850,12 +850,21 @@ class Window(Adw.ApplicationWindow):
             return [("Overdue", overdue), ("Due Today", due_today), ("", open_tasks),
                     ("Completed", completed)]
         unscheduled = [task for task in open_tasks if not task["due"]]
-        future = [("This week", this_week), ("This month", this_month), ("Later", later)]
+        show_periods = self.store.setting("show-week-month-groups", True)
         remainder = []
-        if unscheduled_first:
-            future.insert(0, ("", unscheduled))
+        if show_periods:
+            future = [("This week", this_week), ("This month", this_month), ("Later", later)]
+            if unscheduled_first:
+                future.insert(0, ("", unscheduled))
+            else:
+                remainder.append(("", unscheduled))
         else:
-            remainder.append(("", unscheduled))
+            near_term = this_week + this_month
+            if unscheduled_first:
+                near_term = unscheduled + near_term
+            else:
+                remainder.append(("", unscheduled))
+            future = [("", near_term), ("Later", later)]
         return [("Overdue", overdue), ("Due Today", due_today), *future, *remainder,
                 ("Completed", completed)]
 
