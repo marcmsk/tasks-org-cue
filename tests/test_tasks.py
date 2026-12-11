@@ -18,7 +18,7 @@ from cue.recurrence import GRAPH_CUSTOM, WEEKDAYS, graph_repeat, next_occurrence
 from cue.store import Store
 from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
 from cue.sync_log import LOG, PrivateLogHandler, configure_sync_log
-from cue.window import set_spinner_active
+from cue.window import Window, set_spinner_active
 
 
 ICS = """BEGIN:VCALENDAR
@@ -75,6 +75,44 @@ class StoreTest(unittest.TestCase):
 
         set_spinner_active(spinner, False)
         spinner.set_spinning.assert_called_once_with(False)
+
+    def test_list_tasks_are_grouped_by_upcoming_calendar_period(self):
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 9)
+
+        def item(title, due=None, completed=False):
+            return {"title": title, "due": due, "completed": completed}
+
+        tasks = [
+            item("Overdue", "2026-12-08"),
+            item("Today", "2026-12-09"),
+            item("Week", "2026-12-13"),
+            item("Month", "2026-12-20"),
+            item("Next month", "2027-01-15"),
+            item("Later", "2027-02-01"),
+            item("Unscheduled"),
+            item("Done", "2026-12-09", True),
+        ]
+        window = SimpleNamespace(store=Mock())
+        window.store.setting.return_value = True
+
+        with patch("cue.window.date", FixedDate):
+            groups = Window.task_sections(window, tasks, group_overdue=True,
+                                          group_due_today=True, group_future=True)
+
+        self.assertEqual([(heading, [task["title"] for task in section])
+                          for heading, section in groups], [
+            ("Overdue", ["Overdue"]),
+            ("Due Today", ["Today"]),
+            ("", ["Unscheduled"]),
+            ("This week", ["Week"]),
+            ("This month", ["Month"]),
+            ("Next Month", ["Next month"]),
+            ("", ["Later"]),
+            ("Completed", ["Done"]),
+        ])
 
     def test_sync_logs_are_private_and_can_move_to_a_new_directory(self):
         first = Path(self.tmp.name) / "first"

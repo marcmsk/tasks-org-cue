@@ -294,6 +294,7 @@ class Window(Adw.ApplicationWindow):
         self.children = {}
         self.categories = {}
         self.collapsed_groups = set(self.store.setting("collapsed-list-groups", []))
+        self.collapsed_task_sections = set(self.store.setting("collapsed-task-sections", []))
         self.completed_collapsed = self.store.setting("completed-collapsed", False)
         self.subtask_rows = None
         self.editor_update = None
@@ -785,7 +786,8 @@ class Window(Adw.ApplicationWindow):
                 current = [t for t in tasks if (needle or not t["parent_id"]) and
                            (self.scope == "all" or t["list_id"] == self.scope)]
             groups = self.task_sections(current, group_overdue=self.scope == "all" or current_list is not None,
-                                        group_due_today=current_list is not None)
+                                        group_due_today=current_list is not None,
+                                        group_future=current_list is not None)
         self.title.set_label(name)
         for heading, items in groups:
             if not items:
@@ -795,6 +797,9 @@ class Window(Adw.ApplicationWindow):
             rows.connect("row-activated", self.toggle_task_details)
             if heading == "Completed":
                 self.task_groups.append(self.completed_heading(rows, items, show_list_badge))
+            elif heading in ("This month", "Next Month"):
+                self.task_groups.append(self.collapsible_task_heading(
+                    heading, rows, items, show_list_badge))
             else:
                 if heading:
                     self.task_groups.append(label(heading, "heading"))
@@ -812,9 +817,15 @@ class Window(Adw.ApplicationWindow):
             page.add_css_class("compact")
             self.task_groups.append(page)
 
-    def task_sections(self, tasks, *, group_overdue=False, group_due_today=False):
+    def task_sections(self, tasks, *, group_overdue=False, group_due_today=False, group_future=False):
         open_tasks, overdue, due_today, completed = [], [], [], []
-        today = date.today().isoformat()
+        this_week, this_month, next_month = [], [], []
+        today_day = date.today()
+        today = today_day.isoformat()
+        week_end = today_day + timedelta(days=6 - today_day.weekday())
+        month_end = today_day.replace(day=calendar.monthrange(today_day.year, today_day.month)[1])
+        following = month_end + timedelta(days=1)
+        next_month_end = following.replace(day=calendar.monthrange(following.year, following.month)[1])
         for task in tasks:
             if task["completed"]:
                 completed.append(task)
@@ -822,12 +833,36 @@ class Window(Adw.ApplicationWindow):
                 overdue.append(task)
             elif group_due_today and task["due"] == today:
                 due_today.append(task)
+            elif group_future and task["due"]:
+                due = date.fromisoformat(task["due"])
+                if due <= week_end:
+                    this_week.append(task)
+                elif due <= month_end:
+                    this_month.append(task)
+                elif due <= next_month_end:
+                    next_month.append(task)
+                else:
+                    open_tasks.append(task)
             else:
                 open_tasks.append(task)
-        if self.store.setting("unscheduled-first", True):
-            for group in (open_tasks, completed):
-                group.sort(key=lambda task: task["due"] is not None)
-        return [("Overdue", overdue), ("Due Today", due_today), ("", open_tasks), ("Completed", completed)]
+        unscheduled_first = self.store.setting("unscheduled-first", True)
+        if unscheduled_first:
+            completed.sort(key=lambda task: task["due"] is not None)
+        if not group_future:
+            if unscheduled_first:
+                open_tasks.sort(key=lambda task: task["due"] is not None)
+            return [("Overdue", overdue), ("Due Today", due_today), ("", open_tasks),
+                    ("Completed", completed)]
+        unscheduled = [task for task in open_tasks if not task["due"]]
+        later = [task for task in open_tasks if task["due"]]
+        future = [("This week", this_week), ("This month", this_month), ("Next Month", next_month)]
+        remainder = [("", later)]
+        if unscheduled_first:
+            future.insert(0, ("", unscheduled))
+        else:
+            remainder.append(("", unscheduled))
+        return [("Overdue", overdue), ("Due Today", due_today), *future, *remainder,
+                ("Completed", completed)]
 
     def populate_task_rows(self, rows, tasks, show_list_badge):
         for task in tasks:
@@ -858,6 +893,34 @@ class Window(Adw.ApplicationWindow):
         def toggle(_button):
             self.completed_collapsed = not self.completed_collapsed
             self.store.set_setting("completed-collapsed", self.completed_collapsed)
+            update()
+
+        button.connect("clicked", toggle)
+        update()
+        return button
+
+    def collapsible_task_heading(self, heading, rows, tasks, show_list_badge):
+        content = box(spacing=8)
+        content.append(label(heading, "heading", hexpand=True))
+        content.append(label(str(len(tasks)), "caption", "dim-label"))
+        arrow = Gtk.Image()
+        content.append(arrow)
+        button = Gtk.Button(child=content)
+        button.add_css_class("flat")
+        button.update_property([Gtk.AccessibleProperty.LABEL], [f"{heading} ({len(tasks)})"])
+
+        def update():
+            expanded = heading not in self.collapsed_task_sections
+            if expanded and rows.get_first_child() is None:
+                self.populate_task_rows(rows, tasks, show_list_badge)
+            rows.set_visible(expanded)
+            arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+            button.set_tooltip_text(f"Collapse {heading}" if expanded else f"Expand {heading}")
+            button.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+
+        def toggle(_button):
+            self.collapsed_task_sections.symmetric_difference_update({heading})
+            self.store.set_setting("collapsed-task-sections", sorted(self.collapsed_task_sections))
             update()
 
         button.connect("clicked", toggle)
