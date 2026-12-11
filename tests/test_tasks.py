@@ -109,8 +109,7 @@ class StoreTest(unittest.TestCase):
             ("", ["Unscheduled"]),
             ("This week", ["Week"]),
             ("This month", ["Month"]),
-            ("Next Month", ["Next month"]),
-            ("", ["Later"]),
+            ("Later", ["Next month", "Later"]),
             ("Completed", ["Done"]),
         ])
 

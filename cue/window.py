@@ -797,7 +797,7 @@ class Window(Adw.ApplicationWindow):
             rows.connect("row-activated", self.toggle_task_details)
             if heading == "Completed":
                 self.task_groups.append(self.completed_heading(rows, items, show_list_badge))
-            elif heading in ("This month", "Next Month"):
+            elif heading in ("This month", "Later"):
                 self.task_groups.append(self.collapsible_task_heading(
                     heading, rows, items, show_list_badge))
             else:
@@ -819,13 +819,11 @@ class Window(Adw.ApplicationWindow):
 
     def task_sections(self, tasks, *, group_overdue=False, group_due_today=False, group_future=False):
         open_tasks, overdue, due_today, completed = [], [], [], []
-        this_week, this_month, next_month = [], [], []
+        this_week, this_month, later = [], [], []
         today_day = date.today()
         today = today_day.isoformat()
         week_end = today_day + timedelta(days=6 - today_day.weekday())
         month_end = today_day.replace(day=calendar.monthrange(today_day.year, today_day.month)[1])
-        following = month_end + timedelta(days=1)
-        next_month_end = following.replace(day=calendar.monthrange(following.year, following.month)[1])
         for task in tasks:
             if task["completed"]:
                 completed.append(task)
@@ -839,10 +837,8 @@ class Window(Adw.ApplicationWindow):
                     this_week.append(task)
                 elif due <= month_end:
                     this_month.append(task)
-                elif due <= next_month_end:
-                    next_month.append(task)
                 else:
-                    open_tasks.append(task)
+                    later.append(task)
             else:
                 open_tasks.append(task)
         unscheduled_first = self.store.setting("unscheduled-first", True)
@@ -854,9 +850,8 @@ class Window(Adw.ApplicationWindow):
             return [("Overdue", overdue), ("Due Today", due_today), ("", open_tasks),
                     ("Completed", completed)]
         unscheduled = [task for task in open_tasks if not task["due"]]
-        later = [task for task in open_tasks if task["due"]]
-        future = [("This week", this_week), ("This month", this_month), ("Next Month", next_month)]
-        remainder = [("", later)]
+        future = [("This week", this_week), ("This month", this_month), ("Later", later)]
+        remainder = []
         if unscheduled_first:
             future.insert(0, ("", unscheduled))
         else:

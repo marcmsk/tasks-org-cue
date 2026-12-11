@@ -135,7 +135,7 @@ lists.
 Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
 whether the section is collapsed.
 Selected lists group upcoming tasks into **This week**, **This month**, and
-**Next Month**. The month sections can also be collapsed, and Cue remembers
+**Later**. The latter two sections can also be collapsed, and Cue remembers
 their state.
 
 When Cue reopens, it restores the last selected list or view.
