@@ -720,7 +720,8 @@ class Window(Adw.ApplicationWindow):
         return widget
 
     def reveal_sidebar_controls(self, widget, changed=None):
-        def hover(inside):
+        def hover(controller, inside):
+            widget = controller.get_widget()
             if inside:
                 widget.add_css_class("cue-sidebar-hover")
             else:
@@ -729,8 +730,8 @@ class Window(Adw.ApplicationWindow):
                 changed(inside)
 
         motion = Gtk.EventControllerMotion()
-        motion.connect("enter", lambda *_: hover(True))
-        motion.connect("leave", lambda *_: hover(False))
+        motion.connect("enter", lambda controller, *_: hover(controller, True))
+        motion.connect("leave", lambda controller, *_: hover(controller, False))
         widget.add_controller(motion)
 
     def list_sidebar_row(self, button, item):
