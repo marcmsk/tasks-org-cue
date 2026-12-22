@@ -18,7 +18,7 @@ from cue.recurrence import GRAPH_CUSTOM, WEEKDAYS, graph_repeat, next_occurrence
 from cue.store import Store
 from cue.sync import check_microsoft_access, make_provider, sync_account, sync_list, sync_retry_at, verify_migration
 from cue.sync_log import LOG, PrivateLogHandler, configure_sync_log
-from cue.window import Window, set_spinner_active
+from cue.window import Window, set_spinner_active, task_due_counts
 
 
 ICS = """BEGIN:VCALENDAR
@@ -76,6 +76,18 @@ class StoreTest(unittest.TestCase):
         set_spinner_active(spinner, False)
         spinner.set_spinning.assert_called_once_with(False)
 
+    def test_sidebar_due_counts_skip_completed_and_unscheduled_tasks(self):
+        tasks = [
+            {"due": "2026-12-08", "completed": False},
+            {"due": "2026-12-09", "completed": False},
+            {"due": "2026-12-09", "completed": False},
+            {"due": "2026-12-09", "completed": True},
+            {"due": "2026-12-10", "completed": False},
+            {"due": None, "completed": False},
+        ]
+
+        self.assertEqual(task_due_counts(tasks, "2026-12-09"), (2, 1))
+
     def test_list_tasks_are_grouped_by_upcoming_calendar_period(self):
         class FixedDate(date):
             @classmethod
@@ -106,11 +118,34 @@ class StoreTest(unittest.TestCase):
                           for heading, section in groups], [
             ("Overdue", ["Overdue"]),
             ("Due Today", ["Today"]),
-            ("", ["Unscheduled"]),
             ("This week", ["Week"]),
             ("This month", ["Month"]),
-            ("Later", ["Next month", "Later"]),
+            ("Later", ["Unscheduled", "Next month", "Later"]),
             ("Completed", ["Done"]),
+        ])
+
+    def test_list_unscheduled_tasks_can_sort_last_in_later(self):
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 9)
+
+        tasks = [
+            {"title": "Unscheduled", "due": None, "completed": False},
+            {"title": "Week", "due": "2026-12-13", "completed": False},
+            {"title": "Later", "due": "2027-01-15", "completed": False},
+        ]
+        window = SimpleNamespace(store=Mock())
+        window.store.setting.side_effect = lambda key, default: (
+            False if key == "unscheduled-first" else default)
+
+        with patch("cue.window.date", FixedDate):
+            groups = Window.task_sections(window, tasks, group_future=True)
+
+        self.assertEqual([(heading, [task["title"] for task in section])
+                          for heading, section in groups if section], [
+            ("This week", ["Week"]),
+            ("Later", ["Later", "Unscheduled"]),
         ])
 
     def test_list_week_and_month_groups_can_be_disabled(self):
@@ -179,6 +214,47 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(reopened.list("inbox"))
         self.assertEqual([task["id"] for task in reopened.tasks()], [survivor])
         self.assertEqual(reopened.query("SELECT id FROM tasks WHERE list_id='inbox'"), [])
+
+    def test_moving_a_local_task_moves_its_subtasks_and_queues_a_cloud_create(self):
+        local = self.store.add_list("Local")
+        parent = self.store.add_task(local, "Plan trip")
+        child = self.store.add_subtask(parent, "Book train")
+        self.store.add_account("cloud", "caldav", "Cloud", "https://example.test/", "test")
+        remote = self.store.upsert_remote_list("cloud", "tasks", "Tasks")
+
+        self.assertTrue(self.store.move_task(parent, remote))
+
+        moved = {task["id"]: task for task in self.store.pending(remote)}
+        self.assertEqual(set(moved), {parent, child})
+        self.assertEqual(moved[parent]["list_id"], remote)
+        self.assertEqual(moved[child]["parent_id"], parent)
+
+    def test_moving_a_synced_task_local_keeps_a_source_deletion_tombstone(self):
+        self.store.add_account("cloud", "caldav", "Cloud", "https://example.test/", "test")
+        remote = self.store.upsert_remote_list("cloud", "tasks", "Tasks")
+        self.store.reconcile(remote, [task()])
+        original = self.store.tasks()[0]
+
+        self.assertTrue(self.store.move_task(original["id"], "inbox"))
+
+        moved = self.store.task(original["id"])
+        self.assertEqual(moved["list_id"], "inbox")
+        self.assertIsNone(moved["remote_id"])
+        deletion, = self.store.pending(remote)
+        self.assertTrue(deletion["deleted"])
+        self.assertEqual(deletion["remote_id"], original["remote_id"])
+
+    def test_moving_directly_between_cloud_accounts_is_deferred_to_migration(self):
+        self.store.add_account("first", "caldav", "First", "https://one.example/", "test")
+        self.store.add_account("second", "caldav", "Second", "https://two.example/", "test")
+        source = self.store.upsert_remote_list("first", "tasks", "Tasks")
+        target = self.store.upsert_remote_list("second", "tasks", "Tasks")
+        task_id = self.store.add_task(source, "Keep account boundary")
+
+        with self.assertRaisesRegex(ValueError, "between cloud accounts"):
+            self.store.move_task(task_id, target)
+
+        self.assertEqual(self.store.task(task_id)["list_id"], source)
 
     def test_reminder_debounce_and_completion(self):
         key = self.store.add_task("inbox", "Take a walk")

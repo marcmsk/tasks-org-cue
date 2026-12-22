@@ -293,6 +293,16 @@ class Application(Adw.Application):
         self.task_changed()
         return True
 
+    def move_task(self, task_id, list_id):
+        try:
+            moved = self.store.move_task(task_id, list_id)
+        except ValueError as error:
+            self.notify(str(error))
+            return False
+        if moved:
+            self.task_changed()
+        return moved
+
     def complete_task(self, task_id):
         self.initialize()
         self.change_task(task_id, {"completed": 1})
@@ -574,6 +584,14 @@ class Application(Adw.Application):
                                   active=self.store.setting("show-sync-indicator", True))
         general.add(indicator)
         indicator.connect("notify::active", lambda row, _: self.set_sync_indicator(row.get_active()))
+        timeline = Adw.SwitchRow(
+            title="Show List Timeline",
+            subtitle="Show a vertical timeline and indent task groups in selected lists.",
+            active=self.store.setting("show-list-timeline", True),
+        )
+        general.add(timeline)
+        timeline.connect("notify::active", lambda row, _:
+                         self.set_task_display("show-list-timeline", row.get_active()))
         page.add(general)
         task_views = Adw.PreferencesGroup(title="Task Views")
         for key, title, subtitle, default in (

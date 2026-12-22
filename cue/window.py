@@ -66,6 +66,43 @@ def list_badge(name, color_class):
     return badge
 
 
+def task_due_counts(tasks, today=None):
+    """Return open tasks due today and before today, respectively."""
+    today = today or date.today().isoformat()
+    due_today = overdue = 0
+    for task in tasks:
+        if task["completed"] or not task["due"]:
+            continue
+        if task["due"] == today:
+            due_today += 1
+        elif task["due"] < today:
+            overdue += 1
+    return due_today, overdue
+
+
+def task_count_indicator(due_today, overdue, overdue_only=False):
+    counts = box(valign=Gtk.Align.CENTER)
+    counts.add_css_class("cue-sidebar-count-group")
+    description = []
+    if due_today and not overdue_only:
+        counts.append(label(str(due_today), "cue-sidebar-count",
+                            valign=Gtk.Align.CENTER))
+        description.append(f"{due_today} due today")
+    if due_today and overdue and not overdue_only:
+        counts.append(label("/", "cue-sidebar-count-separator",
+                            valign=Gtk.Align.CENTER))
+    if overdue:
+        counts.append(label(str(overdue), "cue-sidebar-count-overdue",
+                            valign=Gtk.Align.CENTER))
+        description.append(f"{overdue} overdue")
+    if not description:
+        return None
+    accessible = ", ".join(description)
+    counts.set_tooltip_text(accessible)
+    counts.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
+    return counts
+
+
 def scrolled(child):
     return Gtk.ScrolledWindow(child=child, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
 
@@ -126,6 +163,15 @@ CSS = """
 .cue-calendar-day.cue-past:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .40; }
 .cue-calendar-day.cue-empty:not(.cue-selected):not(:hover):not(:focus-visible) .cue-numeral { opacity: .65; }
 .cue-sidebar-row { padding: 0 8px; min-height: 34px; font-weight: normal; }
+.cue-sidebar-count, .cue-sidebar-count-separator, .cue-sidebar-count-overdue {
+    font-variant-numeric: tabular-nums; font-weight: 600;
+}
+.cue-sidebar-count-group {
+    min-height: 14px; padding: 2px 8px; border-radius: 9999px;
+    background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.cue-sidebar-count, .cue-sidebar-count-separator { opacity: .4; }
+.cue-sidebar-count-overdue { color: var(--warning-color, #e5a50a); opacity: .68; }
 .cue-sidebar-heading { min-height: 34px; }
 .cue-section-heading, .cue-editor .title {
     color: alpha(currentColor, .58); font-size: .88em; font-weight: 600;
@@ -699,7 +745,7 @@ class Window(Adw.ApplicationWindow):
         self.render_tasks()
         self.render_subtasks()
 
-    def sidebar_row(self, text, key, icon=None, item=None):
+    def sidebar_row(self, text, key, icon=None, item=None, counts=None, overdue_only=False):
         button = Gtk.Button(hexpand=True)
         button.add_css_class("flat")
         button.add_css_class("cue-sidebar-row")
@@ -711,7 +757,12 @@ class Window(Adw.ApplicationWindow):
             dot.add_css_class("cue-list-dot")
             dot.add_css_class(f"cue-c{item['color']}")
             row.append(dot)
-        row.append(label(text, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        row.append(label(text, max_width_chars=16, ellipsize=Pango.EllipsizeMode.END))
+        if counts:
+            due_today, overdue = counts
+            if indicator := task_count_indicator(due_today, overdue, overdue_only):
+                row.append(indicator)
+        row.append(Gtk.Box(hexpand=True))
         button.set_child(row)
         button.connect("clicked", lambda *_: self.select_scope(key))
         widget = button if item is None else self.list_sidebar_row(button, item)
@@ -813,13 +864,16 @@ class Window(Adw.ApplicationWindow):
         self.navigation.append(heading)
         body = box(True, 2)
         for item in lists:
-            body.append(self.sidebar_row(item["name"], item["id"], item=item))
+            counts = task_due_counts(task for task in self.cache if task["list_id"] == item["id"])
+            body.append(self.sidebar_row(item["name"], item["id"], item=item, counts=counts))
         if account and (tags := self.categories.get(group_id)):
             tag_title = label("Categories", "heading", "cue-section-heading")
             tag_title.set_margin_start(10)
             body.append(tag_title)
             for tag in sorted(tags, key=str.casefold):
-                body.append(self.sidebar_row(tag, (group_id, tag), "bookmark-new-symbolic"))
+                tagged = tags[tag]
+                counts = task_due_counts(task for task in self.cache if task["id"] in tagged)
+                body.append(self.sidebar_row(tag, (group_id, tag), "bookmark-new-symbolic", counts=counts))
         self.navigation.append(body)
 
         def set_expanded():
@@ -842,17 +896,20 @@ class Window(Adw.ApplicationWindow):
 
     def render_sidebar(self):
         empty(self.navigation)
+        combined_counts = task_due_counts(self.visible_tasks)
         for text, key, icon in [("Today", "today", "x-office-calendar-symbolic"),
                                 ("Upcoming", "upcoming", "go-next-symbolic"),
                                 ("All Tasks", "all", "view-list-symbolic")]:
-            self.navigation.append(self.sidebar_row(text, key, icon))
+            counts = combined_counts if key == "today" else None
+            self.navigation.append(self.sidebar_row(text, key, icon, counts=counts))
         if self.show_reminders and (
             self.scope == "reminders"
             or any(item["list_id"] not in self.hidden_lists for item in self.store.active_reminders())
         ):
             self.navigation.append(self.sidebar_row("Reminders", "reminders", "alarm-symbolic"))
         if self.show_overdue:
-            self.navigation.append(self.sidebar_row("Overdue", "overdue", OVERDUE_ICON))
+            self.navigation.append(self.sidebar_row("Overdue", "overdue", OVERDUE_ICON,
+                                                    counts=combined_counts, overdue_only=True))
         if self.show_unscheduled:
             self.navigation.append(self.sidebar_row("Unscheduled", "unscheduled", UNSCHEDULED_ICON))
         visible = [item for item in self.lists if self.show_hidden or item["id"] not in self.hidden_lists]
@@ -864,7 +921,8 @@ class Window(Adw.ApplicationWindow):
             heading.append(label("Favorites", "heading", "cue-section-heading"))
             self.navigation.append(heading)
             for item in favorites:
-                self.navigation.append(self.sidebar_row(item["name"], item["id"], item=item))
+                counts = task_due_counts(task for task in self.cache if task["list_id"] == item["id"])
+                self.navigation.append(self.sidebar_row(item["name"], item["id"], item=item, counts=counts))
         other_lists = [item for item in visible if not item["favorite"]]
         self.sidebar_group("On This Device", [item for item in other_lists if not item["account_id"]])
         for account in self.store.accounts():
@@ -882,11 +940,12 @@ class Window(Adw.ApplicationWindow):
         needle = " ".join(self.search.get_text().casefold().split())
         current_list = self.lists_by_id.get(self.scope)
         tasks = self.cache if current_list and current_list["hidden"] else self.visible_tasks
-        if current_list:
+        show_timeline = current_list is not None and self.store.setting("show-list-timeline", True)
+        if show_timeline:
             self.task_groups.add_css_class("cue-task-timeline")
         else:
             self.task_groups.remove_css_class("cue-task-timeline")
-        self.task_timeline.set_visible(current_list is not None)
+        self.task_timeline.set_visible(show_timeline)
         if needle:
             tasks = [task for task in tasks if needle in " ".join((task["title"] + " " + task["notes"]).casefold().split())]
         show_list_badge = current_list is None
@@ -942,14 +1001,14 @@ class Window(Adw.ApplicationWindow):
             rows.connect("row-activated", self.toggle_task_details)
             if heading == "Completed":
                 heading_widget = self.completed_heading(rows, items, show_list_badge)
-                self.task_groups.append(self.timeline_heading(heading_widget, current_list is not None))
+                self.task_groups.append(self.timeline_heading(heading_widget, show_timeline))
             elif heading in ("This month", "Later"):
                 heading_widget = self.collapsible_task_heading(heading, rows, items, show_list_badge)
-                self.task_groups.append(self.timeline_heading(heading_widget, current_list is not None))
+                self.task_groups.append(self.timeline_heading(heading_widget, show_timeline))
             else:
                 if heading:
                     title = label(heading, "heading", "cue-section-heading", "cue-task-section-heading")
-                    self.task_groups.append(self.timeline_heading(title, current_list is not None))
+                    self.task_groups.append(self.timeline_heading(title, show_timeline))
                 self.populate_task_rows(rows, items, show_list_badge)
             self.task_groups.append(rows)
         if not any(items for _, items in groups):
@@ -998,13 +1057,12 @@ class Window(Adw.ApplicationWindow):
                     ("Completed", completed)]
         unscheduled = [task for task in open_tasks if not task["due"]]
         show_periods = self.store.setting("show-week-month-groups", True)
-        remainder = []
         if show_periods:
-            future = [("This week", this_week), ("This month", this_month), ("Later", later)]
             if unscheduled_first:
-                future.insert(0, ("", unscheduled))
+                later = unscheduled + later
             else:
-                remainder.append(("", unscheduled))
+                later += unscheduled
+            future = [("This week", this_week), ("This month", this_month), ("Later", later)]
         else:
             remaining = this_week + this_month + later
             if unscheduled_first:
@@ -1012,7 +1070,7 @@ class Window(Adw.ApplicationWindow):
             else:
                 remaining += unscheduled
             future = [("Later", remaining)]
-        return [("Overdue", overdue), ("Due Today", due_today), *future, *remainder,
+        return [("Overdue", overdue), ("Due Today", due_today), *future,
                 ("Completed", completed)]
 
     def populate_task_rows(self, rows, tasks, show_list_badge):
@@ -1585,6 +1643,50 @@ class Window(Adw.ApplicationWindow):
         identity.add(title)
         self.editor.append(identity)
         fields = Adw.PreferencesGroup()
+        current_list = self.lists_by_id.get(task["list_id"])
+        if not task["parent_id"] and not task["parent_uid"]:
+            source_account = task["account_id"]
+            destinations = [item for item in self.lists if (
+                item["account_id"] is None or source_account is None or item["account_id"] == source_account
+            )]
+            accounts = {item["id"]: item["name"] for item in self.store.accounts()}
+
+            def destination_name(item):
+                group = accounts.get(item["account_id"], "On This Device")
+                return f"{group} · {item['name']}"
+
+            destination_ids = [item["id"] for item in destinations]
+            location = Adw.ComboRow(title="Category",
+                                    model=Gtk.StringList.new([destination_name(item) for item in destinations]))
+
+            def show_location(list_id):
+                if list_id in destination_ids:
+                    location.set_selected(destination_ids.index(list_id))
+
+            show_location(task["list_id"])
+            displays["list_id"] = show_location
+
+            def move_location(row, _prop):
+                if updating or self.task_id != task_id:
+                    return
+                selected = row.get_selected()
+                if selected >= len(destination_ids):
+                    return
+                target = destination_ids[selected]
+                if target == current["list_id"]:
+                    return
+                if self.app.move_task(task_id, target):
+                    self.highlight_saved(row)
+                else:
+                    show_location(current["list_id"])
+
+            location.connect("notify::selected", move_location)
+            fields.add(location)
+        else:
+            location = Adw.ActionRow(title="Category",
+                                     subtitle=current_list["name"] if current_list else task["list_name"])
+            location.set_tooltip_text("Move the parent task to change this subtask’s list")
+            fields.add(location)
         completed = Adw.SwitchRow(title="Completed", active=bool(task["completed"]))
         displays["completed"] = lambda value: completed.set_active(bool(value))
         completed.connect("notify::active", lambda row, _: apply(row, "completed", int(row.get_active())))

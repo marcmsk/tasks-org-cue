@@ -274,7 +274,8 @@ class Store:
             ORDER BY completed, due IS NULL, due, COALESCE(NULLIF(priority, 0), 5), title COLLATE NOCASE""")
 
     def task(self, task_id):
-        rows = self.query("""SELECT tasks.*, accounts.kind AS account_kind FROM tasks
+        rows = self.query("""SELECT tasks.*, lists.name AS list_name, lists.account_id,
+            lists.color AS list_color, accounts.kind AS account_kind FROM tasks
             JOIN lists ON lists.id=tasks.list_id LEFT JOIN accounts ON accounts.id=lists.account_id
             WHERE tasks.id=? AND tasks.deleted=0""", (task_id,))
         return rows[0] if rows else None
@@ -319,6 +320,67 @@ class Store:
             siblings.insert(position, task_id)
             db.executemany("UPDATE tasks SET sort_order=? WHERE id=?",
                            [(position, sibling) for position, sibling in enumerate(siblings)])
+            return True
+
+    def move_task(self, task_id, target_list_id):
+        """Move a task branch between local lists or one cloud account.
+
+        Providers do not expose one portable move operation.  A task that has
+        already been uploaded is therefore recreated in the destination while
+        a private tombstone remains in the source list until its remote copy is
+        deleted.  Direct moves between two different cloud accounts are left
+        to the explicit migration workflow.
+        """
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("""SELECT tasks.*, lists.account_id FROM tasks
+                JOIN lists ON lists.id=tasks.list_id
+                WHERE tasks.id=? AND tasks.deleted=0""", (task_id,)).fetchone()
+            target = db.execute("SELECT id,account_id FROM lists WHERE id=?", (target_list_id,)).fetchone()
+            if not current or not target or current["list_id"] == target_list_id:
+                return False
+            if current["parent_id"] or current["parent_uid"]:
+                raise ValueError("Move the parent task to change this subtask’s list.")
+            source_account = current["account_id"]
+            target_account = target["account_id"]
+            if source_account and target_account and source_account != target_account:
+                raise ValueError("Tasks can’t yet be moved between cloud accounts.")
+
+            branch = db.execute(TASK_BRANCH + """SELECT tasks.* FROM tasks JOIN branch USING(id)
+                WHERE tasks.deleted=0 ORDER BY tasks.parent_id IS NOT NULL, tasks.sort_order, tasks.rowid""",
+                                (task_id,)).fetchall()
+
+            branch_ids = tuple(row["id"] for row in branch)
+            placeholders = ",".join("?" for _ in branch_ids)
+            db.execute(f"""UPDATE tasks SET list_id=?, remote_id=NULL, remote_version=NULL,
+                raw=NULL, dirty=?, sync_error=NULL, migration_key=NULL,
+                delete_conflict_version=NULL, relation_uid=NULL, parent_uid=NULL,
+                checklist_version=NULL, checklist_checked_at=NULL, revision=revision+1
+                WHERE id IN ({placeholders})""",
+                       (target_list_id, int(target_account is not None), *branch_ids))
+
+            # Keep source-list deletion records for items which already exist
+            # remotely.  Their parent links preserve child-before-parent
+            # deletion ordering during the next sync.
+            tombstones = {row["id"]: new_id() for row in branch if row["remote_id"]}
+            columns = [row["name"] for row in db.execute("PRAGMA table_info(tasks)")]
+            for row in branch:
+                tombstone_id = tombstones.get(row["id"])
+                if tombstone_id is None:
+                    continue
+                values = dict(row)
+                values.update(id=tombstone_id, deleted=1, dirty=1, sync_error=None,
+                              migration_key=None, delete_conflict_version=None)
+                # Set this after every tombstone exists to satisfy the parent
+                # foreign key regardless of branch ordering.
+                values["parent_id"] = None
+                placeholders = ",".join("?" for _ in columns)
+                db.execute(f"INSERT INTO tasks ({','.join(columns)}) VALUES ({placeholders})",
+                           [values[name] for name in columns])
+            db.executemany("UPDATE tasks SET parent_id=? WHERE id=?", [
+                (tombstones.get(row["parent_id"]), tombstones[row["id"]])
+                for row in branch if row["id"] in tombstones and row["parent_id"] in tombstones
+            ])
             return True
 
     def edit_task(self, task_id, changes):

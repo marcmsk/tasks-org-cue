@@ -141,8 +141,12 @@ Use the arrow on **Completed** to hide or show completed tasks. Cue remembers
 whether the section is collapsed.
 Selected lists arrange dated tasks on a subtle timeline with **Due Today**,
 **This week**, **This month**, and **Later** sections. The latter two sections
-can be collapsed, and Cue remembers their state. Turn off **Show Week and Month
-Groups** to combine every remaining open task under **Later**.
+can be collapsed, and Cue remembers their state. Turn off **Show List Timeline**
+under **Preferences → Appearance** to use the standard unindented group layout.
+Tasks without a due date appear at the top or bottom of **Later**, according to
+the **Show Unscheduled Tasks First** preference.
+Turn off **Show Week and Month Groups** to combine every remaining open task
+under **Later**.
 
 When Cue reopens, it restores the last selected list or view.
 
@@ -187,13 +191,18 @@ accounts and an installed desktop session to verify.
   then return with an alert if deletion fails.
 - Task Details now autosaves edits and briefly highlights the saved field.
   Drag subtask handles to change their order, and select Today directly when
-  filling a blank date.
+  filling a blank date. Change a task's category between on-device lists
+  and one cloud account; direct moves between cloud accounts remain part of
+  the migration workflow.
+- Sidebar list and category rows show open-task counts for today and overdue
+  tasks. The Today view shows both counts, while Overdue shows its own count.
 - The optional **Unscheduled** sidebar view collects tasks without due dates.
   Preferences control whether undated tasks sort first or last, and a
   crossed-out calendar marks them in task rows.
-- Selected lists arrange tasks on a subtle date-group timeline. Optional
-  **This week** and **This month** sections can be collapsed or combined into
-  **Later** from Task Views preferences.
+- Selected lists arrange tasks on a subtle date-group timeline that can be
+  disabled from Appearance preferences. Optional **This week** and **This
+  month** sections can be collapsed or combined into **Later** from Task Views
+  preferences.
 - Combined views show colored list badges and a separate **Local** badge for
   on-device tasks. The calendar's Today marker follows the selected list's
   color, with a contrasting workload line. Sidebar headings and hover controls
