@@ -1047,9 +1047,10 @@ class Window(Adw.ApplicationWindow):
                     later.append(task)
             else:
                 open_tasks.append(task)
+        completed.sort(key=lambda task: ((task["completed_at"] or "")
+                                         if "completed_at" in task.keys() else ""),
+                       reverse=True)
         unscheduled_first = self.store.setting("unscheduled-first", True)
-        if unscheduled_first:
-            completed.sort(key=lambda task: task["due"] is not None)
         if not group_future:
             if unscheduled_first:
                 open_tasks.sort(key=lambda task: task["due"] is not None)

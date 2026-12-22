@@ -26,7 +26,7 @@ def new_id():
 
 
 def utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 class Store:
@@ -271,7 +271,8 @@ class Store:
             accounts.kind AS account_kind
             FROM tasks JOIN lists ON lists.id=tasks.list_id
             LEFT JOIN accounts ON accounts.id=lists.account_id WHERE deleted=0
-            ORDER BY completed, due IS NULL, due, COALESCE(NULLIF(priority, 0), 5), title COLLATE NOCASE""")
+            ORDER BY completed, completed_at DESC, due IS NULL, due,
+                COALESCE(NULLIF(priority, 0), 5), title COLLATE NOCASE""")
 
     def task(self, task_id):
         rows = self.query("""SELECT tasks.*, lists.name AS list_name, lists.account_id,

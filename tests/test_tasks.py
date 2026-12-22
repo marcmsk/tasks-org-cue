@@ -94,8 +94,9 @@ class StoreTest(unittest.TestCase):
             def today(cls):
                 return cls(2026, 12, 9)
 
-        def item(title, due=None, completed=False):
-            return {"title": title, "due": due, "completed": completed}
+        def item(title, due=None, completed=False, completed_at=None):
+            return {"title": title, "due": due, "completed": completed,
+                    "completed_at": completed_at}
 
         tasks = [
             item("Overdue", "2026-12-08"),
@@ -105,7 +106,8 @@ class StoreTest(unittest.TestCase):
             item("Next month", "2027-01-15"),
             item("Later", "2027-02-01"),
             item("Unscheduled"),
-            item("Done", "2026-12-09", True),
+            item("Done earlier", None, True, "2026-12-08T10:00:00+00:00"),
+            item("Done recently", "2026-12-09", True, "2026-12-09T10:00:00+00:00"),
         ]
         window = SimpleNamespace(store=Mock())
         window.store.setting.return_value = True
@@ -121,8 +123,23 @@ class StoreTest(unittest.TestCase):
             ("This week", ["Week"]),
             ("This month", ["Month"]),
             ("Later", ["Unscheduled", "Next month", "Later"]),
-            ("Completed", ["Done"]),
+            ("Completed", ["Done recently", "Done earlier"]),
         ])
+
+    def test_completed_tasks_are_loaded_with_most_recent_first(self):
+        earlier = self.store.add_task("inbox", "Done earlier")
+        recent = self.store.add_task("inbox", "Done recently")
+        self.store.edit_task(earlier, {"completed": 1})
+        self.store.edit_task(recent, {"completed": 1})
+        with self.store.db() as db:
+            db.execute("UPDATE tasks SET completed_at=? WHERE id=?",
+                       ("2026-12-08T10:00:00+00:00", earlier))
+            db.execute("UPDATE tasks SET completed_at=? WHERE id=?",
+                       ("2026-12-09T10:00:00+00:00", recent))
+
+        completed = [task["title"] for task in self.store.tasks() if task["completed"]]
+
+        self.assertEqual(completed, ["Done recently", "Done earlier"])
 
     def test_list_unscheduled_tasks_can_sort_last_in_later(self):
         class FixedDate(date):
